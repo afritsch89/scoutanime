@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Container version="2">
+  <Name>ScoutAnime</Name>
+  <Repository>ghcr.io/janos42us/scoutanime:0.2.0</Repository>
+  <Registry>https://github.com/Janos42us/ScoutAnime/pkgs/container/scoutanime</Registry>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/Janos42us/ScoutAnime/issues</Support>
+  <Project>https://github.com/Janos42us/ScoutAnime</Project>
+  <Overview>Scan, inspect and organize anime libraries. Development preview with read-only media access, duplicate detection, language audits and live scan progress.</Overview>
+  <Category>MediaApp:Video Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8099]/</WebUI>
+  <Icon>https://raw.githubusercontent.com/Janos42us/ScoutAnime/main/assets/icon.png</Icon>
+  <ExtraParams>--user=99:100</ExtraParams>
+  <Config Name="WebUI Port" Target="8099" Default="8099" Mode="tcp" Description="HTTP web interface" Type="Port" Display="always" Required="true" Mask="false">8099</Config>
+  <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/scoutanime" Mode="rw" Description="Persistent database; must be writable by UID 99 GID 100" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/scoutanime</Config>
+  <Config Name="Anime Library" Target="/anime" Default="/mnt/user/media_share/anime" Mode="ro" Description="Anime library (read-only for preview)" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/media_share/anime</Config>
+  <Config Name="Administrator Username" Target="SCOUT_USER" Default="admin" Mode="" Description="HTTP basic authentication username" Type="Variable" Display="always" Required="true" Mask="false">admin</Config>
+  <Config Name="Administrator Password" Target="SCOUT_PASSWORD" Default="" Mode="" Description="Choose a strong password before starting" Type="Variable" Display="always" Required="true" Mask="true"></Config>
+  <Config Name="Scan Interval Hours" Target="SCAN_INTERVAL_HOURS" Default="0" Mode="" Description="Zero disables scheduled scanning" Type="Variable" Display="advanced" Required="false" Mask="false">0</Config>
+</Container>

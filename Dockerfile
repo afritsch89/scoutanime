@@ -1,0 +1,9 @@
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg mkvtoolnix && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+WORKDIR /app
+COPY app.py .
+COPY assets ./assets
+EXPOSE 8099
+CMD ["python", "app.py"]

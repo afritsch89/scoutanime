@@ -1,0 +1,172 @@
+import os, sqlite3, hashlib, json, re, subprocess, threading, time, pathlib, urllib.request, urllib.parse
+from flask import Flask, request, redirect, render_template_string, abort
+from werkzeug.security import check_password_hash, generate_password_hash
+from functools import wraps
+app=Flask(__name__)
+ROOT=pathlib.Path(os.getenv('LIBRARY','/anime')).resolve(); DATA=pathlib.Path(os.getenv('CONFIG_DIR','/config')); DATA.mkdir(exist_ok=True)
+DB=DATA/'scout.db'; LOCK=threading.Lock(); STATUS={'state':'Idle','phase':'idle','done':0,'total':0}; CANCEL=threading.Event(); PAUSE=threading.Event()
+CATS=['Kids','Family','Teen','Mature','Ecchi','Adult','Unclassified']
+EXT={'.mkv','.mp4','.avi','.m4v','.webm','.mov','.ts'}
+def db():
+ c=sqlite3.connect(DB,timeout=30); c.row_factory=sqlite3.Row; return c
+with db() as c:
+ c.executescript('''CREATE TABLE IF NOT EXISTS media(path TEXT PRIMARY KEY,size INTEGER,mtime INTEGER,sha TEXT,tracks TEXT,show TEXT,season INTEGER,episode INTEGER,error TEXT); CREATE TABLE IF NOT EXISTS log(ts TEXT DEFAULT CURRENT_TIMESTAMP, action TEXT, detail TEXT); CREATE TABLE IF NOT EXISTS overrides(show TEXT PRIMARY KEY,title TEXT,category TEXT);''')
+with db() as c:
+ c.execute('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, started REAL, ended REAL, state TEXT, done INTEGER, total INTEGER, errors INTEGER)')
+ c.execute("UPDATE jobs SET state='Interrupted',ended=? WHERE ended IS NULL",(time.time(),))
+PASSWORD=os.getenv('SCOUT_PASSWORD',''); USER=os.getenv('SCOUT_USER','admin')
+if not PASSWORD: raise RuntimeError('Set SCOUT_PASSWORD before starting')
+SECRET=hashlib.sha256(PASSWORD.encode()).hexdigest()
+@app.before_request
+def auth():
+ a=request.authorization
+ if not a or a.username!=USER or not __import__('hmac').compare_digest(a.password,PASSWORD): return ('Authentication required',401,{'WWW-Authenticate':'Basic realm="ScoutAnime"'})
+ if request.method=='POST' and request.form.get('token')!=SECRET: abort(403)
+def safe(p):
+ p=pathlib.Path(p).resolve(); p.relative_to(ROOT); return p
+def audit(action,detail):
+ with db() as c:c.execute('INSERT INTO log(action,detail) VALUES(?,?)',(action,detail))
+def probe(p):
+ return json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-of','json',str(p)],timeout=120))['streams']
+def english(t):return t.get('tags',{}).get('language','').lower() in ('eng','en','en-us','en-gb')
+def main(t):return not re.search(r'commentary|director|signs|songs|forced',t.get('tags',{}).get('title',''),re.I) and not t.get('disposition',{}).get('comment',0)
+def parse(p):
+ parts=list(p.relative_to(ROOT).parts); parents=[x for x in parts[:-1] if x not in CATS and not re.fullmatch(r'Season\s*\d+|Specials',x,re.I)]
+ m=re.search(r'\bS(\d+)E(\d+)\b',p.stem,re.I)
+ if m and not re.search(r'S\d+E\d+(?:E\d+|-E?\d+)',p.stem,re.I):return (parents[0] if parents else p.stem[:m.start()].strip(' -._'),int(m[1]),int(m[2]))
+ return (parents[0] if parents else '',None,None)
+def scan(reserved=False):
+ if not reserved and not LOCK.acquire(False):return
+ CANCEL.clear(); PAUSE.clear(); started=time.time(); jid=None
+ STATUS.update(state='Discovering files',phase='discovery',done=0,total=0,errors=0,skipped=0,current='',started=started,ended=None)
+ try:
+  with db() as c:jid=c.execute("INSERT INTO jobs(started,state,done,total,errors) VALUES(?,'Running',0,0,0)",(started,)).lastrowid
+  if not ROOT.is_dir():raise RuntimeError('Library is not mounted')
+  paths=[]
+  def check():
+   while PAUSE.is_set() and not CANCEL.is_set():time.sleep(.2)
+   if CANCEL.is_set():raise InterruptedError('Cancelled')
+  def walkerror(e):raise e
+  for base,dirs,files in os.walk(ROOT,followlinks=False,onerror=walkerror):
+   check(); dirs[:]=[d for d in dirs if not d.startswith(('.', '_')) and not (pathlib.Path(base)/d).is_symlink()]
+   for name in files:
+    p=pathlib.Path(base)/name
+    if p.suffix.lower() in EXT and not p.is_symlink():paths.append(p)
+   STATUS['total']=len(paths)
+  STATUS.update(state='Scanning',phase='scan',total=len(paths)); seen=set()
+  for p in paths:
+   check(); key=str(p);seen.add(key); STATUS['current']=str(p.relative_to(ROOT))
+   try:
+    st=p.stat()
+    with db() as c:old=c.execute('SELECT * FROM media WHERE path=?',(key,)).fetchone()
+    if old and old['size']==st.st_size and old['mtime']==st.st_mtime_ns and not old['error']:
+     STATUS['skipped']+=1;continue
+    sha=''; tracks=[]; error=''
+    try:
+     STATUS['phase']='hashing'; h=hashlib.sha256()
+     with p.open('rb') as f:
+      for block in iter(lambda:f.read(4*1024*1024),b''):
+       check();h.update(block)
+     sha=h.hexdigest(); STATUS['phase']='probing';tracks=probe(p);check()
+    except InterruptedError:raise
+    except Exception as e:error=str(e);STATUS['errors']+=1
+    show,s,e=parse(p)
+    with db() as c:c.execute('INSERT OR REPLACE INTO media (path,size,mtime,sha,tracks,show,season,episode,error) VALUES(?,?,?,?,?,?,?,?,?)',(key,st.st_size,st.st_mtime_ns,sha,json.dumps(tracks),show,s,e,error))
+   except InterruptedError:raise
+   except Exception as e:STATUS['errors']+=1;audit('scan-error',f'{p}: {e}')
+   finally:
+    if not CANCEL.is_set():STATUS['done']+=1
+  with db() as c:
+   for r in c.execute('SELECT path FROM media').fetchall():
+    if r['path'] not in seen and not pathlib.Path(r['path']).exists():c.execute('DELETE FROM media WHERE path=?',(r['path'],))
+  STATUS['state']='Scan complete'
+ except InterruptedError:STATUS['state']='Cancelled'
+ except Exception as e:STATUS['state']='Scan failed: '+str(e)
+ finally:
+  STATUS.update(phase='idle',ended=time.time(),current='')
+  try:
+   if jid is not None:
+    with db() as c:c.execute('UPDATE jobs SET ended=?,state=?,done=?,total=?,errors=? WHERE id=?',(STATUS['ended'],STATUS['state'],STATUS['done'],STATUS['total'],STATUS['errors'],jid))
+  finally:LOCK.release()
+@app.get('/status')
+def status():
+ return dict(STATUS,paused=PAUSE.is_set() and STATUS['phase']!='idle')
+@app.post('/control')
+def control():
+ if STATUS['phase']=='idle':return redirect('/')
+ op=request.form.get('op')
+ if op=='pause':PAUSE.set()
+ elif op=='resume':PAUSE.clear()
+ elif op=='cancel':CANCEL.set();PAUSE.clear()
+ return redirect('/')
+def flags(r):
+ t=json.loads(r['tracks']); a=[x for x in t if x['codec_type']=='audio']; s=[x for x in t if x['codec_type']=='subtitle']; en=[x for x in a if english(x) and main(x)]; sub=[x for x in s if english(x) and main(x)]; return a,s,en,sub
+
+def fresh(r):
+ p=safe(r['path']); st=p.stat()
+ if st.st_size!=r['size'] or st.st_mtime_ns!=r['mtime']:raise ValueError('File changed; rescan first')
+ return p
+@app.post('/action')
+def action():
+ op=request.form['op']
+ if op=='scan':
+  if LOCK.acquire(False):
+   STATUS.update(state='Starting scan',phase='discovery');threading.Thread(target=scan,args=(True,),daemon=True).start()
+  return redirect('/')
+ if not LOCK.acquire(False):return 'Scan or operation in progress',409
+ try:
+  with db() as c:r=c.execute('SELECT * FROM media WHERE path=?',(request.form.get('path',''),)).fetchone()
+  if not r:raise ValueError('Unknown file')
+  p=fresh(r)
+  if op=='audio':
+   if p.suffix.lower()!='.mkv':raise ValueError('Only MKV editing supported')
+   a,s,en,sub=flags(r); cmd=['mkvpropedit',str(p)]
+   for group,typ,chosen in [(a,'a',en[0] if en else None),(s,'s',sub[0] if sub and not en else None)]:
+    if chosen:
+     for i,t in enumerate(group,1):cmd+=['--edit',f'track:{typ}{i}','--set',f'flag-default={int(t==chosen)}']
+   if len(cmd)==2:raise ValueError('No suitable English tracks')
+   audit('audio-before',json.dumps({'path':str(p),'tracks':json.loads(r['tracks'])}));subprocess.run(cmd,check=True,timeout=120); audit('audio',str(p))
+  elif op=='move':
+   cat=request.form['category']; title=request.form['title'].strip(); season=int(request.form['season']); ep=int(request.form['episode'])
+   if cat not in CATS or not title or any(x in title for x in ('/','\\','\x00')) or title in ('.','..') or title.startswith(('.', '_')) or not 0<=season<=999 or not 1<=ep<=9999:raise ValueError('Invalid destination')
+   dest=safe(ROOT/cat/title/f'Season {season:02}'/f'{title} - S{season:02}E{ep:02}{p.suffix.lower()}')
+   if dest.exists():raise ValueError('Destination already exists')
+   if any(x.is_file() and x!=p and x.name.startswith(p.stem+'.') for x in p.parent.iterdir()):raise ValueError('Possible sidecar files; move manually to preserve them')
+   dest.parent.mkdir(parents=True,exist_ok=True); audit('move-before',json.dumps([str(p),str(dest)]));p.rename(dest);audit('move',json.dumps([str(p),str(dest)]))
+   with db() as c:c.execute('DELETE FROM media WHERE path=?',(str(p),))
+  else:raise ValueError('Unknown action')
+ except Exception as e:return str(e),400
+ finally:LOCK.release()
+ return redirect('/')
+@app.get('/lookup')
+def lookup():
+ q=request.args.get('q','').strip()
+ if not q:return {'results':[]}
+ try:
+  url='https://api.jikan.moe/v4/anime?'+urllib.parse.urlencode({'q':q,'limit':5})
+  with urllib.request.urlopen(url,timeout=15) as f: rows=json.load(f)['data']
+  return {'results':[{'title':x['title'],'english':x.get('title_english'),'rating':x.get('rating'),'year':x.get('year'),'genres':[g['name'] for g in x.get('genres',[])+x.get('explicit_genres',[])], 'url':x.get('url')} for x in rows]}
+ except Exception as e:return {'error':str(e)},502
+@app.get('/')
+def index():
+ q=request.args.get('q',''); page=max(0,request.args.get('page',0,type=int)); mode=request.args.get('mode','all')
+ with db() as c:
+  rows=c.execute('SELECT * FROM media WHERE path LIKE ? ORDER BY path',('%'+q+'%',)).fetchall(); hashes={r[0] for r in c.execute("SELECT sha FROM media WHERE sha!='' GROUP BY sha HAVING count(*)>1")}; episodes={tuple(r) for r in c.execute("SELECT lower(show),season,episode FROM media WHERE show!='' AND season IS NOT NULL GROUP BY lower(show),season,episode HAVING count(*)>1")}; logs=c.execute('SELECT * FROM log ORDER BY rowid DESC LIMIT 15').fetchall()
+ items=[]; counts={'Files':len(rows),'Exact duplicate files':0,'Episode candidates':0,'English default fixes':0,'No embedded English subs':0,'Unparsed episodes':0}
+ for r in rows:
+  a,s,en,sub=flags(r); d=r['sha'] in hashes; e=(r['show'].lower(),r['season'],r['episode']) in episodes; fix=bool(en and not en[0].get('disposition',{}).get('default')); missing=not sub; unknown=r['episode'] is None
+  for k,v in zip(list(counts)[1:],[d,e,fix,missing,unknown]):counts[k]+=int(v)
+  if mode=='duplicates' and not(d or e) or mode=='audio' and not fix or mode=='subs' and not missing or mode=='unknown' and not unknown:continue
+  items.append((r,d,e,fix,missing))
+ groups={}
+ for item in items:
+  r=item[0]; name=r['show'] or '(Unidentified)'; group=groups.setdefault(name,{});group.setdefault(r['season'],[]).append(item)
+ with db() as c: jobs=c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 20').fetchall()
+ return render_template_string(TEMPLATE,groups=groups,jobs=jobs,has_english=lambda r:int(bool(flags(r)[2])),items=items,counts=counts,status=STATUS['state'],cats=CATS,token=SECRET,q=q,mode=mode,page=page,total=len(items),logs=logs)
+TEMPLATE='''<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>ScoutAnime</title><style>details{margin:8px 0;padding:10px;border:1px solid #475569;border-radius:6px}summary{cursor:pointer;padding:6px}body{font:15px system-ui;background:#111827;color:#e5e7eb;margin:30px}a{color:#93c5fd}button,input,select{padding:8px;border-radius:5px;border:1px solid #64748b;background:#1f2937;color:white}button{cursor:pointer}section,article{background:#1f2937;padding:16px;border-radius:8px;margin:12px 0} .stats{display:flex;flex-wrap:wrap;gap:12px}.stats div{background:#273449;padding:14px;border-radius:6px}small{color:#a5b4fc}form{display:inline-block;margin:5px}h1{color:#a7f3d0}p{overflow-wrap:anywhere}</style><h1>ScoutAnime <small>v0.2.0</small></h1><section><h2 id="state">{{status}}</h2><progress id="bar" style="width:100%"></progress><p id="telemetry"></p><p id="current"></p><form method=post action=/control><input type=hidden name=token value="{{token}}"><button name=op value=pause>Pause</button> <button name=op value=resume>Resume</button> <button name=op value=cancel>Cancel</button></form><a href="/">Refresh library</a></section><script>async function poll(){try{const r=await fetch('/status',{cache:'no-store'});if(!r.ok)return;const s=await r.json();document.querySelector('#state').textContent=s.state+(s.paused?' (paused)':'');const b=document.querySelector('#bar');if(s.phase==='discovery'){b.removeAttribute('value')}else{b.max=s.total||1;b.value=s.done||0}let elapsed=s.started?Math.max(0,((s.ended||Date.now()/1000)-s.started)):0;let speed=elapsed?(s.done||0)/elapsed:0;let eta=speed&&s.phase!=='idle'?Math.round((s.total-s.done)/speed):null;document.querySelector('#telemetry').textContent=`${s.total?Math.round(100*s.done/s.total):0}% · ${s.done||0} / ${s.total||0} files · ${s.skipped||0} unchanged · ${s.errors||0} errors · ${Math.round(elapsed)}s elapsed · ${speed.toFixed(1)} files/s`+(eta===null?'':` · ETA ${eta}s`);document.querySelector('#current').textContent=(s.phase||'')+' '+(s.current||'')}catch(e){document.querySelector('#state').textContent='Connection lost; retrying'}}poll();setInterval(poll,1000)</script><form method=post action=/action><input type=hidden name=token value="{{token}}"><button name=op value=scan>Scan library</button></form><section class=stats>{% for k,v in counts.items() %}<div>{{k}}<h2>{{v}}</h2></div>{% endfor %}</section><form><input name=q value="{{q}}" placeholder="Search path"><select name=mode>{% for m in ['all','duplicates','audio','subs','unknown'] %}<option {% if m==mode %}selected{% endif %}>{{m}}</option>{% endfor %}</select><button>Filter</button></form><p>{{groups|length}} shows · {{total}} matching files</p>{% for name,seasons in groups|dictsort %}{% set ns=namespace(files=0,issues=0,dubs=0,subs=0,dupes=0) %}{% for season,entries in seasons.items() %}{% set ns.files=ns.files+entries|length %}{% for r,d,e,fix,missing in entries %}{% set ns.dubs=ns.dubs+has_english(r) %}{% set ns.subs=ns.subs+(not missing)|int %}{% set ns.dupes=ns.dupes+(d or e)|int %}{% if d or e or fix or missing or r.error %}{% set ns.issues=ns.issues+1 %}{% endif %}{% endfor %}{% endfor %}<details><summary><strong>{{name}}</strong> · {{seasons|length}} season groups · {{ns.files}} files · {{ns.issues}} flagged</summary><p><small>English audio {{ns.dubs}}/{{ns.files}} · English subtitles {{ns.subs}}/{{ns.files}} · duplicate candidates {{ns.dupes}}</small></p><p><a target=_blank href="/lookup?q={{name|urlencode}}">Search metadata (Jikan)</a></p>{% for season,entries in seasons.items() %}<details><summary>Season {{season if season is not none else 'Unmapped'}} · {{entries|length}} files</summary>{% for r,d,e,fix,missing in entries %}<article><p>{{r.path}}</p><small>{{'Exact duplicate · ' if d else ''}}{{'Episode duplicate candidate · ' if e else ''}}{{'English default fix · ' if fix else ''}}{{'No embedded English subs · ' if missing else ''}}{{r.error}}</small><p><a target=_blank href="/lookup?q={{r.show|urlencode}}">Look up anime rating (Jikan JSON)</a></p><form method=post action=/action><input type=hidden name=token value="{{token}}"><input type=hidden name=path value="{{r.path}}"><button name=op value=audio>Apply English track defaults</button></form><form method=post action=/action onsubmit="return confirm('Move this episode to the selected destination?')"><input type=hidden name=token value="{{token}}"><input type=hidden name=path value="{{r.path}}"><select name=category>{% for c in cats %}<option {% if c=='Unclassified' %}selected{% endif %}>{{c}}</option>{% endfor %}</select><input name=title value="{{r.show}}" required placeholder="Show (year)"><input name=season type=number min=0 value="{{r.season if r.season is not none else ''}}" required placeholder=Season><input name=episode type=number min=1 value="{{r.episode if r.episode is not none else ''}}" required placeholder=Episode><button name=op value=move>Approve move</button></form></article>{% endfor %}</details>{% endfor %}</details>{% endfor %}<section><h2>Scan history</h2>{% for j in jobs %}<p>#{{j.id}} · {{j.state}} · {{j.done}} / {{j.total}} files · {{j.errors}} errors</p>{% else %}<p>No scans yet.</p>{% endfor %}</section><section><h2>Recent actions</h2>{% for l in logs %}<p>{{l.ts}} {{l.action}} {{l.detail[:300]}}</p>{% endfor %}</section>'''
+def scheduler():
+ interval=int(os.getenv('SCAN_INTERVAL_HOURS','0'))
+ if interval>0:
+  while True:scan();time.sleep(interval*3600)
+if __name__=='__main__':
+ threading.Thread(target=scheduler,daemon=True).start();app.run(host='0.0.0.0',port=8099,threaded=True)
