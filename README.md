@@ -8,18 +8,18 @@
 
 ScoutAnime is a self-hosted anime library management tool for Docker, Unraid and Plex users. It scans existing media libraries, identifies potential duplicates, audits audio and subtitle tracks, and helps prepare media for Plex-compatible organization.
 
-> \*\*Development preview (v0.2.0):\*\* ScoutAnime starts with read-only access to your media. Automated bulk processing, classification and audio track reordering are not yet available.
+> **Development preview (v0.3.0):** ScoutAnime starts with read-only access to your media. Automated bulk processing, classification and audio track reordering are not yet available.
 
 ## Features
 
-* Real-time scan progress, file counts, scan speed and estimated time remaining.
-* Expandable library browser grouped by inferred show, season and episode.
-* SHA-256 exact-file duplicate detection and potential duplicate episode identification.
-* English audio and embedded subtitle audits.
-* Manual metadata lookup through Jikan (MyAnimeList).
-* Individual MKV default-track flag changes and manually confirmed Plex-compatible file moves when write access is enabled.
-* Incremental scanning, scheduled scans, persistent SQLite database and scan history.
-* Pause, resume and cancel scan controls.
+- Real-time scan progress, file counts, scan speed and estimated time remaining.
+- Expandable library browser grouped by inferred show, season and episode.
+- SHA-256 exact-file duplicate detection and potential duplicate episode identification.
+- English audio and embedded subtitle audits.
+- Manual metadata lookup through Jikan (MyAnimeList).
+- Individual MKV default-track flag changes and manually confirmed Plex-compatible file moves when write access is enabled.
+- Incremental scanning, scheduled scans, persistent SQLite database and scan history.
+- Pause, resume and cancel scan controls.
 
 ## Installation with Docker
 
@@ -40,17 +40,17 @@ Create a file named `compose.yaml`:
 ```yaml
 services:
   scoutanime:
-    image: ghcr.io/afritsch89/scoutanime:0.2.0
-    container\_name: scoutanime
+    image: ghcr.io/afritsch89/scoutanime:0.3.0
+    container_name: scoutanime
     ports:
       - "8099:8099"
     user: "99:100"
     environment:
-      SCOUT\_USER: admin
-      SCOUT\_PASSWORD: ${SCOUT\_PASSWORD:?Set SCOUT\_PASSWORD in .env}
-      SCAN\_INTERVAL\_HOURS: "0"
+      SCOUT_USER: admin
+      SCOUT_PASSWORD: ${SCOUT_PASSWORD:?Set SCOUT_PASSWORD in .env}
+      SCAN_INTERVAL_HOURS: "0"
     volumes:
-      - /path/to/anime:/anime:ro
+      - /path/to/anime:/anime:rw
       - ./config:/config:rw
     restart: unless-stopped
 ```
@@ -60,7 +60,7 @@ Replace `/path/to/anime` with the absolute path to your anime library. The confi
 Create a `.env` file containing a strong, unique password:
 
 ```dotenv
-SCOUT\_PASSWORD=replace-with-a-strong-password
+SCOUT_PASSWORD=replace-with-a-strong-password
 ```
 
 Start the container:
@@ -77,7 +77,7 @@ The registry image must be published and publicly accessible. If it is not avail
 ### Build from source
 
 ```bash
-git clone https://github.com/Janos42us/ScoutAnime.git
+git clone https://github.com/afritsch89/scoutanime.git
 cd ScoutAnime
 docker build -t scoutanime:local .
 ```
@@ -93,10 +93,9 @@ ScoutAnime includes an Unraid Docker template. Community Applications listing ap
 1. Ensure Docker is enabled in **Settings → Docker**.
 2. Open the Unraid terminal and download the template:
 
-```bash
+   ```bash
    mkdir -p /boot/config/plugins/dockerMan/templates-user
-   curl -fL https://raw.githubusercontent.com/afritsch89/scoutanime/main/templates/scoutanime.xml \\
-     -o /boot/config/plugins/dockerMan/templates-user/my-scoutanime.xml
+   curl -fL https://raw.githubusercontent.com/afritsch89/scoutanime/main/templates/scoutanime.xml -o /boot/config/plugins/dockerMan/templates-user/my-scoutanime.xml
    mkdir -p /mnt/user/appdata/scoutanime
    chown 99:100 /mnt/user/appdata/scoutanime
    ```
@@ -104,15 +103,15 @@ ScoutAnime includes an Unraid Docker template. Community Applications listing ap
 3. Open **Docker → Add Container** and select the ScoutAnime user template.
 4. Configure the following settings:
 
-|Setting|Default|Description|
-|-|-|-|
-|Repository|`ghcr.io/janos42us/scoutanime:0.2.0`|Published container image|
-|WebUI port|`8099`|Host port|
-|Appdata|`/mnt/user/appdata/scoutanime`|Persistent configuration and database|
-|Anime library|`/mnt/user/media\_share/anime`|Change to your actual media share|
-|Administrator username|`admin`|WebUI login|
-|Administrator password|None|Required; choose a strong password|
-|Scan interval|`0`|Hours between scans; zero disables scheduling|
+   | Setting | Default | Description |
+   | --- | --- | --- |
+   | Repository | `ghcr.io/afritsch89/scoutanime:0.3.0` | Published container image |
+   | WebUI port | `8099` | Host port |
+   | Appdata | `/mnt/user/appdata/scoutanime` | Persistent configuration and database |
+   | Anime library | `/mnt/user/media_share/anime` | Change to your actual media share |
+   | Administrator username | `admin` | WebUI login |
+   | Administrator password | None | Required; choose a strong password |
+   | Scan interval | `0` | Hours between scans; zero disables scheduling |
 
 5. Click **Apply** to download and start the container.
 6. Open the ScoutAnime container menu and select **WebUI**, or navigate to `http://YOUR-UNRAID-IP:8099`.
@@ -121,14 +120,14 @@ The template requires the published image to be available. If it is not availabl
 
 ## Configuration
 
-|Container setting|Default|Purpose|
-|-|-|-|
-|`/anime`|—|Media library mount (read-only recommended)|
-|`/config`|—|Persistent database and application data|
-|`SCOUT\_USER`|`admin`|Login username|
-|`SCOUT\_PASSWORD`|Required|Login password|
-|`SCAN\_INTERVAL\_HOURS`|`0`|Recurring scans; positive integer hours|
-|`8099/tcp`|—|Web interface|
+| Container setting | Default | Purpose |
+| --- | --- | --- |
+| `/anime` | — | Media library mount (read/write for GUI switching; use read-only for Docker enforcement) |
+| `/config` | — | Persistent database and application data |
+| `SCOUT_USER` | `admin` | Login username |
+| `SCOUT_PASSWORD` | Required | Login password |
+| `SCAN_INTERVAL_HOURS` | `0` | Recurring scans; positive integer hours |
+| `8099/tcp` | — | Web interface |
 
 ScoutAnime uses HTTP Basic authentication. Run it on a trusted local network or behind an HTTPS reverse proxy. Do not expose it directly to the internet. A browser-based first-run setup wizard is planned but not yet implemented.
 
@@ -144,12 +143,12 @@ Subsequent scans reuse successful records for files whose size and modification 
 
 ## File modifications and safety
 
-The default installation mounts media read-only. To enable supported individual edits, back up your media and change the `/anime` mount to read/write (`:rw` in Compose, or the corresponding Unraid path access mode). Recreate the container to apply the change.
+The default installation mounts media read/write but ScoutAnime starts in application-level RO mode. Use the Library Access control in the WebUI to enable RW after backing up your media. A Docker read-only mount cannot be overridden in the WebUI. Existing installations using `:ro` must change the mount to `:rw` and recreate the container once. Application-level RO is not an OS-level security boundary.
 
-* MKV audio and subtitle default flags can be changed without re-encoding. This does not physically reorder tracks. Language tags and track titles must be accurate; Plex playback preferences may override default flags.
-* File moves require manually confirmed show, season and episode information. Existing destinations and probable sidecar files block moves. Moves are limited to same-filesystem renames.
-* Duplicate candidates require review. ScoutAnime does not automatically delete or quarantine files.
-* Changes are logged, but rollback is manual. Back up media before enabling writes and rescan after changes.
+- MKV audio and subtitle default flags can be changed without re-encoding. This does not physically reorder tracks. Language tags and track titles must be accurate; Plex playback preferences may override default flags.
+- File moves require manually confirmed show, season and episode information. Existing destinations and probable sidecar files block moves. Moves are limited to same-filesystem renames.
+- Duplicate candidates require review. ScoutAnime does not automatically delete or quarantine files.
+- Changes are logged, but rollback is manual. Back up media before enabling writes and rescan after changes.
 
 ## Current limitations and roadmap
 
@@ -166,15 +165,14 @@ docker compose pull
 docker compose up -d
 ```
 
-For Unraid, update the repository tag in the container settings when a new version is released, then apply the changes. Preserve the `/config` mount and credentials. The v0.2.0 database is compatible with existing v0.1.1 scan records.
+For Unraid, update the repository tag in the container settings when a new version is released, then apply the changes. Preserve the `/config` mount and credentials. The v0.3.0 database is compatible with existing v0.1.1 scan records.
 
 ## Support
 
-Report bugs and request features through [GitHub Issues](https://github.com/Janos42us/ScoutAnime/issues). Include the application version, installation method and relevant logs, with credentials and sensitive paths removed.
+Report bugs and request features through [GitHub Issues](https://github.com/afritsch89/scoutanime/issues). Include the application version, installation method and relevant logs, with credentials and sensitive paths removed.
 
 ```bash
 docker logs --tail 100 scoutanime
 ```
 
 This is an early development release. Core synthetic scan tests have passed, but full Docker runtime and Unraid installation testing have not been completed. No software license has been selected yet.
-

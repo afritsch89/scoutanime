@@ -27,3 +27,21 @@ with tempfile.TemporaryDirectory() as tmp:
  html=Environment(autoescape=True).from_string(app.TEMPLATE).render(groups={'Example':{1:[(r,False,False,True,True)]}},jobs=[],has_english=lambda r:1,counts={},status='Idle',cats=app.CATS,token='test',q='',mode='all',total=1,logs=[])
  assert 'Example' in html and 'English audio 1/1' in html and 'Season 1' in html
  print('PASS: scan, SQLite insert, incremental skip, job history, grouped template rendering')
+
+# Persistent settings and backend write guard; no media mutation needed.
+from unittest.mock import patch
+with tempfile.TemporaryDirectory() as tmp:
+ app.DB=pathlib.Path(tmp)/'access.db'
+ with app.db() as c:
+  c.execute('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+  c.execute("INSERT INTO settings VALUES('access','ro')")
+ assert app.access_mode()=='ro'
+ try:app.require_rw(pathlib.Path(tmp));raise AssertionError('RO bypass')
+ except ValueError:pass
+ with app.db() as c:c.execute("UPDATE settings SET value='rw' WHERE key='access'")
+ assert app.access_mode()=='rw'
+ with patch.object(app,'writable',return_value=False):
+  try:app.require_rw(pathlib.Path(tmp));raise AssertionError('mount bypass')
+  except ValueError:pass
+ with patch.object(app,'writable',return_value=True):app.require_rw(pathlib.Path(tmp))
+ print('PASS: persistent access state and backend write guards')

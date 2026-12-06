@@ -9,6 +9,6 @@ services:
       SCOUT_PASSWORD: ${SCOUT_PASSWORD:?Set a password in .env}
       SCAN_INTERVAL_HOURS: '0'
     volumes:
-      - /mnt/user/media_share/anime:/anime:ro
+      - /mnt/user/media_share/anime:/anime:rw
       - /mnt/user/appdata/scoutanime:/config
     restart: unless-stopped
