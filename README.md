@@ -40,7 +40,7 @@ Create a file named `compose.yaml`:
 ```yaml
 services:
   scoutanime:
-    image: ghcr.io/janos42us/scoutanime:0.2.0
+    image: ghcr.io/afritsch89/scoutanime:0.2.0
     container\_name: scoutanime
     ports:
       - "8099:8099"
