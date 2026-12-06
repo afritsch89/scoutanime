@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Container version="2">
   <Name>ScoutAnime</Name>
-  <Repository>ghcr.io/afritsch89/scoutanime:0.3.0</Repository>
+  <Repository>ghcr.io/afritsch89/scoutanime:latest</Repository>
   <Registry>https://github.com/afritsch89/scoutanime/pkgs/container/scoutanime</Registry>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
   <Support>https://github.com/afritsch89/scoutanime/issues</Support>
   <Project>https://github.com/afritsch89/scoutanime</Project>
-  <Overview>Scan, inspect and organize anime libraries. Development preview with GUI read-only/read-write controls, duplicate detection, language audits and live scan progress.</Overview>
+  <Overview>Scan, inspect and organize anime libraries. Development preview with GUI read-only/read-write controls, duplicate detection, language audits and live scan progress, targeted scans, metadata and integrity checks. Optional GPU setup is documented in the README.</Overview>
   <Category>MediaApp:Video Tools:</Category>
   <WebUI>http://[IP]:[PORT:8099]/</WebUI>
   <Icon>https://raw.githubusercontent.com/afritsch89/scoutanime/main/assets/icon.png</Icon>

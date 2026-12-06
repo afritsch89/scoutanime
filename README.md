@@ -8,7 +8,7 @@
 
 ScoutAnime is a self-hosted anime library management tool for Docker, Unraid and Plex users. It scans existing media libraries, identifies potential duplicates, audits audio and subtitle tracks, and helps prepare media for Plex-compatible organization.
 
-> **Development preview (v0.3.0):** ScoutAnime starts with read-only access to your media. Automated bulk processing, classification and audio track reordering are not yet available.
+> **Development preview (v0.4.0):** ScoutAnime starts with read-only access to your media. Automated bulk processing, classification and audio track reordering are not yet available.
 
 ## Features
 
@@ -40,7 +40,7 @@ Create a file named `compose.yaml`:
 ```yaml
 services:
   scoutanime:
-    image: ghcr.io/afritsch89/scoutanime:0.3.0
+    image: ghcr.io/afritsch89/scoutanime:latest
     container_name: scoutanime
     ports:
       - "8099:8099"
@@ -105,7 +105,7 @@ ScoutAnime includes an Unraid Docker template. Community Applications listing ap
 
    | Setting | Default | Description |
    | --- | --- | --- |
-   | Repository | `ghcr.io/afritsch89/scoutanime:0.3.0` | Published container image |
+   | Repository | `ghcr.io/afritsch89/scoutanime:latest` | Published container image |
    | WebUI port | `8099` | Host port |
    | Appdata | `/mnt/user/appdata/scoutanime` | Persistent configuration and database |
    | Anime library | `/mnt/user/media_share/anime` | Change to your actual media share |
@@ -165,7 +165,7 @@ docker compose pull
 docker compose up -d
 ```
 
-For Unraid, update the repository tag in the container settings when a new version is released, then apply the changes. Preserve the `/config` mount and credentials. The v0.3.0 database is compatible with existing v0.1.1 scan records.
+For Unraid, update the repository tag in the container settings when a new version is released, then apply the changes. Preserve the `/config` mount and credentials. The v0.4.0 database is compatible with existing v0.1.1 scan records.
 
 ## Support
 
@@ -176,3 +176,19 @@ docker logs --tail 100 scoutanime
 ```
 
 This is an early development release. Core synthetic scan tests have passed, but full Docker runtime and Unraid installation testing have not been completed. No software license has been selected yet.
+
+## v0.4.0: targeted scans, metadata and integrity
+
+Use **Full library scan** for a full inventory or browse to a directory/file and use **Scan selected target**. Enable Force rescan to refresh unchanged files. Existing database records outside the selected scope are preserved. Private/system directories prefixed with `.` or `_` are skipped during recursive discovery. Metadata search is performed per show; select the correct Jikan result and save it. Ratings and available provider reasons are shown inline; unreported advisory categories remain unknown. Season assignment supports manually selected files numbered in displayed order; explicit season/episode filename patterns are parsed automatically. Absolute numbering still needs manual mapping. Season assignments are logical until a user approves an individual move. The move form previews the proposed Plex name. It refuses collisions and sidecar files, and uses a same-filesystem hard link followed by unlink; cross-filesystem moves are not supported.
+
+Integrity checks operate on indexed files in the selected scope: quick checks read container/stream information, standard checks decode three short samples, and deep checks decode all audio and video streams. Results are cached with file size and modification timestamp. A pass is not proof of completeness or Plex client compatibility. A failed decode is a diagnostic, not proof that a download is corrupt. Pause/cancel takes effect between files, not inside an active FFmpeg decode.
+
+### Optional hardware decoding (Unraid)
+
+CPU-only installation is the default. GPU configuration is optional; select the backend in the integrity form. GPU decoding is experimental and falls back to CPU on a reported hardware decode error. For strict integrity checking use CPU.
+
+- AMD / Intel: add `--device=/dev/dri:/dev/dri` in Unraid Extra Parameters, keeping `--user=99:100`. Add `--group-add=<numeric render GID>` (and video GID if needed) using the group IDs of the host device nodes, e.g. `stat -c '%g %n' /dev/dri/renderD*`. Select AMD or Intel and the applicable render device in the GUI. The image installs Mesa and Intel VAAPI drivers.
+- NVIDIA: install the appropriate Unraid NVIDIA driver/plugin and add `--runtime=nvidia` in Extra Parameters. Set `NVIDIA_VISIBLE_DEVICES` to the GPU UUID (or `all`) and `NVIDIA_DRIVER_CAPABILITIES=video,compute,utility`. Select NVIDIA in the GUI. Host runtime must provide compatible NVIDIA libraries.
+- Optional local XML examples are in `examples/`, separate from the default CA template. Do not install the GPU variants alongside the main container on the same port/config directory. No privileged mode is required.
+
+GPU paths, driver compatibility and actual acceleration have not been validated on hardware. Bulk audio remux/reordering, metadata-based automatic season mapping, advanced naming templates, complete parental advisory data, first-run wizard, and rollback remain planned. Existing individual MKV default flag and move actions still require RW.

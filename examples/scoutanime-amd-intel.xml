@@ -1,0 +1,21 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Container version="2">
+  <Name>ScoutAnime-AMD-Intel</Name>
+  <Repository>ghcr.io/afritsch89/scoutanime:latest</Repository>
+  <Registry>https://github.com/afritsch89/scoutanime/pkgs/container/scoutanime</Registry>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/afritsch89/scoutanime/issues</Support>
+  <Project>https://github.com/afritsch89/scoutanime</Project>
+  <Overview>Scan, inspect and organize anime libraries. Development preview with GUI read-only/read-write controls, duplicate detection, language audits and live scan progress, targeted scans, metadata and integrity checks. Optional GPU setup is documented in the README. AMD/Intel variant: add host render/video supplemental group IDs to Extra Parameters if needed.</Overview>
+  <Category>MediaApp:Video Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8099]/</WebUI>
+  <Icon>https://raw.githubusercontent.com/afritsch89/scoutanime/main/assets/icon.png</Icon>
+  <ExtraParams>--user=99:100 --device=/dev/dri:/dev/dri</ExtraParams>
+  <Config Name="WebUI Port" Target="8099" Default="8099" Mode="tcp" Description="HTTP web interface" Type="Port" Display="always" Required="true" Mask="false">8099</Config>
+  <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/scoutanime" Mode="rw" Description="Persistent database; must be writable by UID 99 GID 100" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/scoutanime</Config>
+  <Config Name="Anime Library" Target="/anime" Default="/mnt/user/media_share/anime" Mode="rw" Description="Anime library; ScoutAnime defaults to application read-only mode" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/media_share/anime</Config>
+  <Config Name="Administrator Username" Target="SCOUT_USER" Default="admin" Mode="" Description="HTTP basic authentication username" Type="Variable" Display="always" Required="true" Mask="false">admin</Config>
+  <Config Name="Administrator Password" Target="SCOUT_PASSWORD" Default="" Mode="" Description="Choose a strong password before starting" Type="Variable" Display="always" Required="true" Mask="true" />
+  <Config Name="Scan Interval Hours" Target="SCAN_INTERVAL_HOURS" Default="0" Mode="" Description="Zero disables scheduled scanning" Type="Variable" Display="advanced" Required="false" Mask="false">0</Config>
+</Container>
