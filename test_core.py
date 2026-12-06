@@ -25,8 +25,8 @@ with tempfile.TemporaryDirectory() as tmp:
  assert app.STATUS['done']==1
  with app.db() as c:r=c.execute('select * from media').fetchone();assert r['show']=='Example' and r['episode']==1;assert c.execute('select count(*) from jobs').fetchone()[0]==1
  app.scan();assert app.STATUS['skipped']==1
- html=Environment(autoescape=True).from_string(app.TEMPLATE).render(groups={'Example':{1:[(r,False,False,True,True)]}},jobs=[],has_english=lambda r:1,counts={},status='Idle',cats=app.CATS,token='test',q='',mode='all',total=1,logs=[])
- assert 'Example' in html and 'English audio 1/1' in html and 'Season 1' in html
+ html=Environment(autoescape=True).from_string(app.TEMPLATE).render(groups={'Unclassified':{'Example':{1:[(r,False,False,True,True)]}}},category_of=lambda p:'Unclassified',category_paths={},view='category',jobs=[],has_english=lambda r:1,counts={},status='Idle',cats=app.CATS,token='test',q='',mode='all',total=1,logs=[])
+ assert 'Example' in html and 'English audio 1/1' in html and 'Season 01' in html
  print('PASS: scan, SQLite insert, incremental skip, job history, grouped template rendering')
 
 # Persistent settings and backend write guard; no media mutation needed.
@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as tmp:
  import subprocess, shutil
  root=pathlib.Path(tmp); app.ROOT=root/'anime'; app.ROOT.mkdir(); app.DB=root/'new.db'
  with app.db() as c:
-  c.executescript('''CREATE TABLE media(path TEXT PRIMARY KEY,size INTEGER,mtime INTEGER,sha TEXT,tracks TEXT,show TEXT,season INTEGER,episode INTEGER,error TEXT); CREATE TABLE jobs(id INTEGER PRIMARY KEY, started REAL, ended REAL, state TEXT, done INTEGER, total INTEGER, errors INTEGER); CREATE TABLE assignments(path TEXT PRIMARY KEY,season INTEGER,episode INTEGER); CREATE TABLE health(path TEXT PRIMARY KEY,size INTEGER,mtime INTEGER,level TEXT,result TEXT,detail TEXT); CREATE TABLE log(ts TEXT DEFAULT CURRENT_TIMESTAMP,action TEXT,detail TEXT);''')
+  c.executescript('''CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE media(path TEXT PRIMARY KEY,size INTEGER,mtime INTEGER,sha TEXT,tracks TEXT,show TEXT,season INTEGER,episode INTEGER,error TEXT); CREATE TABLE jobs(id INTEGER PRIMARY KEY, started REAL, ended REAL, state TEXT, done INTEGER, total INTEGER, errors INTEGER); CREATE TABLE assignments(path TEXT PRIMARY KEY,season INTEGER,episode INTEGER); CREATE TABLE health(path TEXT PRIMARY KEY,size INTEGER,mtime INTEGER,level TEXT,result TEXT,detail TEXT); CREATE TABLE log(ts TEXT DEFAULT CURRENT_TIMESTAMP,action TEXT,detail TEXT);''')
  p=app.ROOT/'A'/'Season 01'/'A - 01v2.mkv';p.parent.mkdir(parents=True);p.write_bytes(b'a')
  q=app.ROOT/'B'/'B - S01E01.mkv';q.parent.mkdir();q.write_bytes(b'b')
  app.scan();assert app.STATUS['done']==2,app.STATUS
@@ -70,3 +70,31 @@ with tempfile.TemporaryDirectory() as tmp:
   assert app.verify(media,'deep')[0]=='Decoded',app.verify(media,'deep')
   p.write_bytes(b'');assert app.verify(p,'quick')[0]=='Failed'
   print('PASS: real FFmpeg quick, sample, full decode and empty file detection')
+
+with tempfile.TemporaryDirectory() as tmp:
+ from unittest.mock import patch
+ from types import SimpleNamespace
+ root=pathlib.Path(tmp);app.ROOT=root/'anime';app.ROOT.mkdir();app.DB=root/'categories.db'
+ with app.db() as c:
+  c.executescript('''CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE media(path TEXT PRIMARY KEY,size INTEGER,mtime INTEGER,sha TEXT,tracks TEXT,show TEXT,season INTEGER,episode INTEGER,error TEXT); CREATE TABLE assignments(path TEXT PRIMARY KEY,season INTEGER,episode INTEGER); CREATE TABLE log(ts TEXT DEFAULT CURRENT_TIMESTAMP,action TEXT,detail TEXT);''')
+  for cat,filename,season,ep in [('Ecchi','special.mkv',0,1),('Ecchi','ep10.mkv',None,None),('Ecchi','ep2.mkv',None,None),('Family','ep1.mkv',1,1)]:
+   path=str(app.ROOT/cat/'Example'/filename)
+   c.execute('INSERT INTO media VALUES(?,?,?,?,?,?,?,?,?)',(path,1,1,'','[]','Example',season,ep,''))
+ with app.db() as c:rows=c.execute('SELECT * FROM media').fetchall()
+ groups=app.group_library([(r,False,False,False,False) for r in rows],app.categories())
+ assert list(groups['Ecchi']['Example'])==[0,None]
+ assert len(groups['Family']['Example'][1])==1
+ assert groups['Ecchi']['Example'][None][0][0]['path'].endswith('ep2.mkv')
+ html=Environment(autoescape=True).from_string(app.TEMPLATE).render(groups=groups,category_of=app.category_of,category_paths={},view='category',jobs=[],has_english=lambda r:0,counts={},status='Idle',cats=app.CATS,token='test',q='',mode='all',total=4,logs=[])
+ assert 'Season 00 — Specials' in html and 'S00E01' in html and 'data-assigned hidden' in html and 'Unassigned' in html
+ assert '<option selected>Ecchi</option>' in html and '<option selected>Family</option>' in html
+ class Form(dict):
+  def getlist(self,key):return self[key]
+ path=str(app.ROOT/'Ecchi'/'Example'/'ep2.mkv')
+ with patch.object(app,'request',SimpleNamespace(form=Form(season='0',episode='1',paths=[path],show='Example'))):
+  assert app.assign()[1]==400
+ with patch.object(app,'request',SimpleNamespace(form=Form(season='0',episode='2',paths=[path],show='Example'))),patch.object(app,'redirect',lambda x:x):
+  assert app.assign()=='/'
+ with app.db() as c:assert tuple(c.execute('SELECT season,episode FROM media WHERE path=?',(path,)).fetchone())==(0,2)
+ assert app.parse(app.ROOT/'Ecchi'/'Example'/'Season 01'/'[Group]Example_-_02_-_Title.mkv')==('Example',1,2)
+ print('PASS: category isolation, numeric ordering, specials, hidden assigned files, category defaults, assignment collision prevention, underscore parser')

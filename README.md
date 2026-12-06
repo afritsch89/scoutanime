@@ -8,7 +8,7 @@
 
 ScoutAnime is a self-hosted anime library management tool for Docker, Unraid and Plex users. It scans existing media libraries, identifies potential duplicates, audits audio and subtitle tracks, and helps prepare media for Plex-compatible organization.
 
-> **Development preview (v0.4.0):** ScoutAnime starts with read-only access to your media. Automated bulk processing, classification and audio track reordering are not yet available.
+> **Development preview (v0.4.1):** ScoutAnime starts with read-only access to your media. Automated bulk processing, classification and audio track reordering are not yet available.
 
 ## Features
 
@@ -192,3 +192,7 @@ CPU-only installation is the default. GPU configuration is optional; select the 
 - Optional local XML examples are in `examples/`, separate from the default CA template. Do not install the GPU variants alongside the main container on the same port/config directory. No privileged mode is required.
 
 GPU paths, driver compatibility and actual acceleration have not been validated on hardware. Bulk audio remux/reordering, metadata-based automatic season mapping, advanced naming templates, complete parental advisory data, first-run wizard, and rollback remain planned. Existing individual MKV default flag and move actions still require RW.
+
+## v0.4.1: category and season management
+
+The default library view groups existing top-level category folders into shows, seasons and episodes. Configure category names in the WebUI; this does not move files. Category scan buttons scan the corresponding directory recursively. Series and Issues views are also available. Existing category is the default for individual move proposals. Season 00 is displayed as Specials. The assignment picker hides fully assigned episodes unless explicitly requested, supports selecting visible files and shift-click ranges, and rejects conflicting episode numbers. Logical assignments work in RO mode. Existing SQLite data is retained. Metadata provider changes and general bulk file operations are deferred.

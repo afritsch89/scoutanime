@@ -1,3 +1,11 @@
+## 0.4.1 — category and season management
+
+- Category-first library, configurable folder names, series and issues views.
+- Category scan controls; preserve current category in move forms.
+- Season 00 specials, numeric ordering, logical episode labels and assignment selection improvements.
+- Reject conflicting manual episode assignments; support underscore-separated anime filenames.
+- No metadata provider change or database migration required.
+
 # Changelog
 
 ## 0.3.0 — access controls and distribution fixes
