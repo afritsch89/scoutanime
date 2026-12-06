@@ -1,3 +1,11 @@
+## 0.4.2 — navigation and scoped bulk operations
+
+- Dedicated show pages, library/scanner/jobs/settings navigation and modal form feedback.
+- Scoped show/season/checked-file previews and execution for rescans, integrity, English default flags and Plex folder normalization.
+- Signed expiring plans, destination and sidecar conflict checks, stale-record verification, and RO/RW enforcement.
+- Retain database schema and container settings.
+- Current limitations: serialized jobs, no rollback or cross-filesystem moves, existing metadata connectivity issue, no credential wizard.
+
 ## 0.4.1 — category and season management
 
 - Category-first library, configurable folder names, series and issues views.

@@ -8,9 +8,12 @@
 
 ScoutAnime is a self-hosted anime library management tool for Docker, Unraid and Plex users. It scans existing media libraries, identifies potential duplicates, audits audio and subtitle tracks, and helps prepare media for Plex-compatible organization.
 
-> **Development preview (v0.4.1):** ScoutAnime starts with read-only access to your media. Automated bulk processing, classification and audio track reordering are not yet available.
+> **Development preview (v0.4.2):** ScoutAnime starts with read-only access to your media. Reviewed bulk operations are available for indexed shows, seasons and selected episodes. Automatic classification, physical audio track reordering and rollback remain pending.
 
 ## Features
+
+- Dedicated show pages, category navigation and modal notifications.
+- Scoped bulk rescans, integrity checks, English MKV default flags and Plex-compatible moves with signed, expiring previews.
 
 - Real-time scan progress, file counts, scan speed and estimated time remaining.
 - Expandable library browser grouped by inferred show, season and episode.
@@ -196,3 +199,9 @@ GPU paths, driver compatibility and actual acceleration have not been validated 
 ## v0.4.1: category and season management
 
 The default library view groups existing top-level category folders into shows, seasons and episodes. Configure category names in the WebUI; this does not move files. Category scan buttons scan the corresponding directory recursively. Series and Issues views are also available. Existing category is the default for individual move proposals. Season 00 is displayed as Specials. The assignment picker hides fully assigned episodes unless explicitly requested, supports selecting visible files and shift-click ranges, and rejects conflicting episode numbers. Logical assignments work in RO mode. Existing SQLite data is retained. Metadata provider changes and general bulk file operations are deferred.
+
+## v0.4.2: navigation and scoped operations
+
+Open Library, choose a show, then select Entire show, a season (including Season 00), or checked episodes under Bulk operations. Select an operation and preview it. In RO mode the preview is available but applying media changes requires RW. Existing destinations, unknown episode numbers and possible sidecars block moves; resolve these before creating a new preview. The preview expires after 15 minutes.
+
+Bulk rescans inspect indexed files only. Use Scanner to discover newly added files in a directory. Bulk moves use hard links and therefore require compatible source/destination filesystems; cross-filesystem copying is not implemented. Stop downloaders or other media-writing services before applying changes. Back up media and the persistent `/config` directory. Jobs are serialized, and cancellation takes effect between files (or during hashing). Interrupted jobs are not automatically resumed. Audio changes set default flags only, not physical track order. No automatic rollback or deletion is included. Metadata provider connectivity remains unresolved.

@@ -1,4 +1,4 @@
-import secrets, os, sqlite3, hashlib, json, re, subprocess, threading, time, pathlib, urllib.request, urllib.parse
+import hmac, base64, secrets, os, sqlite3, hashlib, json, re, subprocess, threading, time, pathlib, urllib.request, urllib.parse
 from flask import Flask, request, redirect, render_template_string, abort, send_from_directory
 from werkzeug.security import check_password_hash, generate_password_hash
 from functools import wraps
@@ -103,7 +103,7 @@ def parse(p):
  if season is None and any(x.casefold()=='specials' for x in parts[:-1]):season=0
  m=re.search(r'(?:^|[ _]-[ _])(\d{1,4})(?:v\d+)?(?:[ _]|$|\[)',p.stem,re.I)
  return name,season,int(m[1]) if m else None
-def scan(reserved=False,target=None,force=False):
+def scan(reserved=False,target=None,force=False,selected=None):
  if not reserved and not LOCK.acquire(False):return
  CANCEL.clear(); PAUSE.clear(); started=time.time(); jid=None
  STATUS.update(state='Discovering files',phase='discovery',done=0,total=0,errors=0,skipped=0,current='',started=started,ended=None)
@@ -117,7 +117,8 @@ def scan(reserved=False,target=None,force=False):
    while PAUSE.is_set() and not CANCEL.is_set():time.sleep(.2)
    if CANCEL.is_set():raise InterruptedError('Cancelled')
   def walkerror(e):raise e
-  for base,dirs,files in ([(str(target.parent),[],[target.name])] if target.is_file() else os.walk(target,followlinks=False,onerror=walkerror)):
+  source=([(str(p.parent),[],[p.name]) for p in map(safe,selected)] if selected is not None else [(str(target.parent),[],[target.name])] if target.is_file() else os.walk(target,followlinks=False,onerror=walkerror))
+  for base,dirs,files in source:
    check(); dirs[:]=[d for d in dirs if not d.startswith(('.', '_')) and not (pathlib.Path(base)/d).is_symlink()]
    for name in files:
     p=pathlib.Path(base)/name
@@ -129,7 +130,7 @@ def scan(reserved=False,target=None,force=False):
    try:
     st=p.stat()
     with db() as c:old=c.execute('SELECT * FROM media WHERE path=?',(key,)).fetchone()
-    if not force and old and old['size']==st.st_size and old['mtime']==st.st_mtime_ns and not old['error']:
+    if not force and old and old['sha'] and old['size']==st.st_size and old['mtime']==st.st_mtime_ns and not old['error']:
      show,s,e=parse(p)
      with db() as c:
       override=c.execute('SELECT season,episode FROM assignments WHERE path=?',(key,)).fetchone()
@@ -159,7 +160,7 @@ def scan(reserved=False,target=None,force=False):
     if not CANCEL.is_set():STATUS['done']+=1
   with db() as c:
    for r in c.execute('SELECT path FROM media').fetchall():
-    if (pathlib.Path(r['path'])==target or target in pathlib.Path(r['path']).parents) and r['path'] not in seen and not pathlib.Path(r['path']).exists():c.execute('DELETE FROM media WHERE path=?',(r['path'],))
+    if selected is None and (pathlib.Path(r['path'])==target or target in pathlib.Path(r['path']).parents) and r['path'] not in seen and not pathlib.Path(r['path']).exists():c.execute('DELETE FROM media WHERE path=?',(r['path'],))
   STATUS['state']='Scan complete'
  except InterruptedError:STATUS['state']='Cancelled'
  except Exception as e:STATUS['state']='Scan failed: '+str(e)
@@ -171,7 +172,7 @@ def scan(reserved=False,target=None,force=False):
   finally:LOCK.release()
 @app.get('/status')
 def status():
- return dict(STATUS,paused=PAUSE.is_set() and STATUS['phase']!='idle')
+ return dict(STATUS,paused=PAUSE.is_set() and STATUS['phase']!='idle',busy=LOCK.locked())
 @app.post('/control')
 def control():
  if STATUS['phase']=='idle':return redirect('/')
@@ -196,6 +197,7 @@ def action():
   if not target.exists():return 'Target missing',400
   if LOCK.acquire(False):
    STATUS.update(state='Starting scan',phase='discovery');threading.Thread(target=scan,args=(True,target,request.form.get('force')=='yes'),daemon=True).start()
+  else:return 'Scan or operation in progress',409
   return redirect('/')
  if not LOCK.acquire(False):return 'Scan or operation in progress',409
  try:
@@ -236,6 +238,11 @@ def lookup():
   return {'results':[{'id':x['mal_id'],'title':x['title'],'english':x.get('title_english'),'rating':x.get('rating'),'year':x.get('year'),'genres':[g['name'] for g in x.get('genres',[])+x.get('explicit_genres',[])], 'url':x.get('url')} for x in rows]}
  except Exception as e:return {'error':str(e)},502
 @app.get('/')
+@app.get('/show')
+@app.get('/library')
+@app.get('/jobs')
+@app.get('/scanner')
+@app.get('/settings')
 def index():
  q=request.args.get('q',''); page=max(0,request.args.get('page',0,type=int)); mode=request.args.get('mode','all')
  with db() as c:
@@ -247,22 +254,33 @@ def index():
   if mode=='duplicates' and not(d or e) or mode=='audio' and not fix or mode=='subs' and not missing or mode=='unknown' and not unknown:continue
   items.append((r,d,e,fix,missing))
  cats=categories(); groups=group_library(items,cats)
+ detail=request.path=='/show'; screen=request.path.strip('/') or 'dashboard'
+ if detail:
+  cat=request.args.get('category',''); name=request.args.get('show','')
+  groups={cat:{name:groups[cat][name]}} if cat in groups and name in groups[cat] else {}
  with db() as c:
   saved=c.execute("SELECT value FROM settings WHERE key='library_view'").fetchone()
  view=request.args.get('view',saved[0] if saved else 'category')
  if view not in ('category','series','issues'):view='category'
  if 'view' in request.args:
   with db() as c:c.execute("INSERT OR REPLACE INTO settings VALUES('library_view',?)",(view,))
- if view=='issues':groups=group_library([x for x in items if any(x[1:]) or x[0]['error'] or x[0]['season'] is None or x[0]['episode'] is None],cats)
- if view=='series':
+ if not detail and view=='issues':groups=group_library([x for x in items if any(x[1:]) or x[0]['error'] or x[0]['season'] is None or x[0]['episode'] is None],cats)
+ if not detail and view=='series':
   # Keep category identity even when titles match across folders.
   groups={'All series':{name+' ['+cat+']':seasons for cat,shows in groups.items() for name,seasons in shows.items()}}
  with db() as c: jobs=c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 20').fetchall()
  with db() as c:
   metas={r['show']:json.loads(r['payload']) for r in c.execute('SELECT * FROM metadata')}
   health={r['path']:dict(r) for r in c.execute('SELECT * FROM health')}
- return render_template_string(TEMPLATE,root=str(ROOT),metas=metas,health=health,flags=flags,groups=groups,view=view,category_paths={cat:str(ROOT/pathlib.Path(next(iter(next(iter(shows.values())).values()))[0][0]['path']).relative_to(ROOT).parts[0]) for cat,shows in groups.items() if shows},category_of=lambda p:category_of(p,cats),jobs=jobs,has_english=lambda r:int(bool(flags(r)[2])),items=items,counts=counts,status=STATUS['state'],cats=cats,token=SECRET,q=q,mode=mode,page=page,total=len(items),logs=logs,access=access_mode(),mount_rw=writable())
-TEMPLATE='''<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>ScoutAnime</title><link rel="icon" href="/assets/icon.png"><style>details{margin:8px 0;padding:10px;border:1px solid #503477;border-radius:6px}summary{cursor:pointer;padding:6px}body{font:15px system-ui;background:#080c18;color:#e5e7eb;margin:30px}a{color:#41e8ef}button,input,select{padding:8px;border-radius:5px;border:1px solid #7353a1;background:#11182b;color:white}button{cursor:pointer}section,article{background:#11182b;padding:16px;border-radius:8px;margin:12px 0} .stats{display:flex;flex-wrap:wrap;gap:12px}.stats div{background:#18213a;padding:14px;border-radius:6px}small{color:#a5b4fc}form{display:inline-block;margin:5px}h1{color:#41e8ef}p{overflow-wrap:anywhere}</style><h1 style="display:flex;align-items:center;gap:12px;border-bottom:2px solid #8548d9;padding-bottom:12px"><img src="/assets/icon.png" width="60" height="60" alt="">ScoutAnime <small>v0.4.1</small></h1><section><strong>Library access: {{access|default('ro')|upper}}</strong> · Mount {{'writable' if mount_rw else 'read-only or unavailable'}}<form method=post action=/access><input type=hidden name=token value="{{token}}"><button name=mode value=ro>Enable RO</button></form><form method=post action=/access onsubmit="return confirm('Enable media modifications? Back up your files first.')"><input type=hidden name=token value="{{token}}"><input type=hidden name=confirm value=yes><button name=mode value=rw {% if not mount_rw %}disabled{% endif %}>Enable RW</button></form></section><section><h2 id="state">{{status}}</h2><progress id="bar" style="width:100%"></progress><p id="telemetry"></p><p id="current"></p><form method=post action=/control><input type=hidden name=token value="{{token}}"><button name=op value=pause>Pause</button> <button name=op value=resume>Resume</button> <button name=op value=cancel>Cancel</button></form><a href="/">Refresh library</a></section><script>async function poll(){try{const r=await fetch('/status',{cache:'no-store'});if(!r.ok)return;const s=await r.json();document.querySelector('#state').textContent=s.state+(s.paused?' (paused)':'');const b=document.querySelector('#bar');if(s.phase==='discovery'){b.removeAttribute('value')}else{b.max=s.total||1;b.value=s.done||0}let elapsed=s.started?Math.max(0,((s.ended||Date.now()/1000)-s.started)):0;let speed=elapsed?(s.done||0)/elapsed:0;let eta=speed&&s.phase!=='idle'?Math.round((s.total-s.done)/speed):null;document.querySelector('#telemetry').textContent=`${s.total?Math.round(100*s.done/s.total):0}% · ${s.done||0} / ${s.total||0} files · ${s.skipped||0} unchanged · ${s.errors||0} errors · ${Math.round(elapsed)}s elapsed · ${speed.toFixed(1)} files/s`+(eta===null?'':` · ETA ${eta}s`);document.querySelector('#current').textContent=(s.phase||'')+' '+(s.current||'')}catch(e){document.querySelector('#state').textContent='Connection lost; retrying'}}poll();setInterval(poll,1000)</script><form method=post action=/action><input type=hidden name=token value="{{token}}"><button name=op value=scan>Full library scan</button></form><section><h2>Targeted scan / integrity</h2><div id="browser"></div><form method=post action=/action><input type=hidden name=token value="{{token}}"><input name=target id=target value="{{root|default('/anime')}}" size=45><label><input type=checkbox name=force value=yes> Force rescan</label><button name=op value=scan>Scan selected target</button></form><form method=post action=/integrity><input type=hidden name=token value="{{token}}"><input name=target id=integritytarget value="{{root|default('/anime')}}" size=45><select name=level><option>quick</option><option>standard</option><option>deep</option></select><select name=backend><option>cpu</option><option>amd</option><option>intel</option><option>nvidia</option></select><input name=device value="/dev/dri/renderD128"><button>Verify selected files</button></form><script>async function browse(path){const res=await fetch('/browse?path='+encodeURIComponent(path));const d=await res.json();const box=document.getElementById('browser');box.replaceChildren();if(!res.ok){box.textContent=d.error;return}selectPath(d.path);function add(label,fn){let b=document.createElement('button');b.type='button';b.textContent=label;b.onclick=fn;box.append(b)}if(d.parent)add('↑ Parent',()=>browse(d.parent));for(const e of d.entries)add((e.directory?'📁 ':'▶ ')+e.name,()=>e.directory?browse(e.path):selectPath(e.path))}function selectPath(p){document.getElementById('target').value=p;document.getElementById('integritytarget').value=p}browse(document.getElementById('target').value);function previewMove(btn){let f=btn.form;if(!f.reportValidity())return;let t=f.elements.title.value,s=String(f.elements.season.value).padStart(2,'0'),e=String(f.elements.episode.value).padStart(2,'0'),ext=f.elements.path.value.split('.').pop();f.querySelector('output').textContent=' → '+f.elements.category.value+'/'+t+'/Season '+s+'/'+t+' - S'+s+'E'+e+'.'+ext;}async function lookupShow(btn,name){let box=btn.parentElement.querySelector('select');box.replaceChildren();try{let r=await fetch('/lookup?q='+encodeURIComponent(name));let d=await r.json();if(!r.ok)throw Error(d.error);for(let x of d.results){let o=document.createElement('option');o.value=x.id;o.textContent=(x.english||x.title)+' — '+(x.year||'?')+' — '+(x.rating||'Unknown');box.append(o)}if(!box.options.length)throw Error('No matches');}catch(e){alert(e.message)}}</script></section><section class=stats>{% for k,v in counts.items() %}<div>{{k}}<h2>{{v}}</h2></div>{% endfor %}</section><form><input name=q value="{{q}}" placeholder="Search path"><select name=mode>{% for m in ['all','duplicates','audio','subs','unknown'] %}<option {% if m==mode %}selected{% endif %}>{{m}}</option>{% endfor %}</select><button>Filter</button></form><p>{{groups|length}} shows · {{total}} matching files</p><section><form method=get><input type=hidden name=q value="{{q}}"><input type=hidden name=mode value="{{mode}}"><select name=view><option value=category {% if view=='category' %}selected{% endif %}>Category view</option><option value=series {% if view=='series' %}selected{% endif %}>Series view</option><option value=issues {% if view=='issues' %}selected{% endif %}>Issues view</option></select><button>Change view</button></form><details><summary>Configure categories</summary><form method=post action=/categories><input type=hidden name=token value="{{token}}"><input name=categories size=70 value="{{cats|join(', ')}}"><button>Save categories</button></form><small>Comma-separated top-level folder names. No files are moved.</small></details></section><script>function selectCandidates(f,checked){for(const x of f.querySelectorAll('input[name=paths]'))if(!x.closest('[hidden]'))x.checked=checked}function toggleAssigned(f,show){for(const x of f.querySelectorAll('[data-assigned]')){x.hidden=!show;if(!show)x.querySelector('input').checked=false}}document.addEventListener('click',e=>{let x=e.target;if(x.name!=='paths')return;let f=x.form, a=[...f.querySelectorAll('input[name=paths]')].filter(y=>!y.closest('[hidden]'));if(e.shiftKey&&f.lastBox&&a.includes(f.lastBox)){let i=a.indexOf(x),j=a.indexOf(f.lastBox);for(let k=Math.min(i,j);k<=Math.max(i,j);k++)a[k].checked=x.checked}f.lastBox=x});</script>{% for cat,shows in groups.items() %}<details class=category><summary><strong style="color:#41e8ef">{{cat}}</strong> · {{shows|length}} shows{% set cs=namespace(n=0) %}{% for ss in shows.values() %}{% for ee in ss.values() %}{% set cs.n=cs.n+ee|length %}{% endfor %}{% endfor %} · {{cs.n}} files</summary>{% if cat!='All series' and cat!='Unclassified' %}<form method=post action=/action><input type=hidden name=token value="{{token}}"><input type=hidden name=target value="{{category_paths.get(cat,root)}}"><button name=op value=scan>Scan category</button></form>{% endif %}{% for display_name,seasons in shows|dictsort %}{% set name=(seasons.values()|first|first)[0].show %}{% set current_category=category_of((seasons.values()|first|first)[0].path) %}{% set ns=namespace(files=0,issues=0,dubs=0,subs=0,dupes=0) %}{% for season,entries in seasons.items() %}{% set ns.files=ns.files+entries|length %}{% for r,d,e,fix,missing in entries %}{% set ns.dubs=ns.dubs+has_english(r) %}{% set ns.subs=ns.subs+(not missing)|int %}{% set ns.dupes=ns.dupes+(d or e)|int %}{% if d or e or fix or missing or r.error %}{% set ns.issues=ns.issues+1 %}{% endif %}{% endfor %}{% endfor %}<details><summary><strong>{{display_name}}</strong> · {{seasons|length}} season groups · {{ns.files}} files · {{ns.issues}} flagged · EN audio {{ns.dubs}}/{{ns.files}} · {{(metas|default({})).get(name,{}).get("rating","Rating unknown")}}</summary><p><small>English audio {{ns.dubs}}/{{ns.files}} · English subtitles {{ns.subs}}/{{ns.files}} · duplicate candidates {{ns.dupes}}</small></p>{% set m=(metas|default({})).get(name) %}{% if m %}<p><strong>{{m.title}} · {{m.rating}}</strong> · Suggested category: {{m.category|default('Unclassified')}} · {{m.genres|join(', ')}}</p><p>{{m.reasons|join('; ') or 'No specific content reasons reported'}} · Other advisory categories unknown (including drugs unless manually verified).</p>{% else %}<p>Rating unknown — match metadata below.</p>{% endif %}<form method=post action=/metadata><input type=hidden name=token value="{{token}}"><input type=hidden name=show value="{{name}}"><button type=button data-show="{{name}}" onclick="lookupShow(this,this.dataset.show)">Search metadata</button><select name=id required></select><button>Save match</button></form><details><summary>Assign season / episode numbers</summary><form method=post action=/assign><input type=hidden name=token value="{{token}}"><input type=hidden name=show value="{{name}}">Season <input name=season type=number min=0 required> <small>0 = Specials</small> Starting episode <input name=episode type=number min=1 value=1 required><div><label><input type=checkbox onchange="toggleAssigned(this.form,this.checked)"> Include already assigned episodes</label><button type=button onclick="selectCandidates(this.form,true)">Select visible</button><button type=button onclick="selectCandidates(this.form,false)">Clear selection</button></div>{% for sn,files in seasons.items() %}{% for rr,dd,ee,ff,mm in files %}<div {% if rr.season is not none and rr.episode is not none %}data-assigned hidden{% endif %}><label><input type=checkbox name=paths value="{{rr.path}}">{% if rr.season is not none and rr.episode is not none %}S{{'%02d'|format(rr.season)}}E{{'%02d'|format(rr.episode)}} · {% endif %}{{rr.path}}</label></div>{% endfor %}{% endfor %}<button>Save assignments in displayed order</button></form></details>{% for season,entries in seasons.items() %}<details><summary>{{'Unassigned' if season is none else 'Season %02d — Specials'|format(season) if season==0 else 'Season %02d'|format(season)}} · {{entries|length}} files{% set sc=namespace(en=0) %}{% for rr,dd,ee,ff,mm in entries %}{% set sc.en=sc.en+has_english(rr) %}{% endfor %} · EN audio {{sc.en}}/{{entries|length}}</summary>{% for r,d,e,fix,missing in entries %}<article><strong>{{"S%02dE%02d"|format(r.season,r.episode) if r.season is not none and r.episode is not none else "Unassigned"}}</strong><p>{{r.path}}</p><small>{{'Exact duplicate · ' if d else ''}}{{'Episode duplicate candidate · ' if e else ''}}{{'English default fix · ' if fix else ''}}{{'No embedded English subs · ' if missing else ''}}{{r.error}}</small><p>English audio: {{'Yes' if has_english(r) else 'No suitable tagged track'}} · English subtitles: {{'Yes' if not missing else 'No suitable embedded track'}}</p>{% if flags is defined %}{% set aa,ss,en,su=flags(r) %}<p>{% for t in aa %}Audio {{loop.index}}: {{t.get('tags',{}).get('language','unknown')}} / {{t.get('codec_name','?')}} {{'(default)' if t.get('disposition',{}).get('default') else ''}} · {% endfor %}</p>{% endif %}{% set h=(health|default({})).get(r.path) %}<p>Integrity: {{h.result if h and h.size==r.size and h.mtime==r.mtime else 'Untested or changed'}} {% if h and h.size==r.size and h.mtime==r.mtime %}— {{h.detail}}{% endif %}</p><form method=post action=/action><input type=hidden name=token value="{{token}}"><input type=hidden name=target value="{{r.path}}"><button name=op value=scan>Rescan episode</button></form><form method=post action=/action><input type=hidden name=token value="{{token}}"><input type=hidden name=path value="{{r.path}}"><button name=op value=audio {% if access != 'rw' or not mount_rw %}disabled{% endif %}>Apply English track defaults</button></form><form method=post action=/action onsubmit="return confirm('Move this episode to the selected destination?')"><input type=hidden name=token value="{{token}}"><input type=hidden name=path value="{{r.path}}"><select name=category>{% for c in cats %}<option {% if c==current_category %}selected{% endif %}>{{c}}</option>{% endfor %}</select><input name=title value="{{m.title if m else r.show}}{{' (' ~ m.year ~ ')' if m and m.year else ''}}" required placeholder="Show (year)"><input name=season type=number min=0 value="{{r.season if r.season is not none else ''}}" required placeholder=Season><input name=episode type=number min=1 value="{{r.episode if r.episode is not none else ''}}" required placeholder=Episode><button type=button onclick="previewMove(this)">Preview name</button><output></output><button name=op value=move {% if access != 'rw' or not mount_rw %}disabled{% endif %}>Approve move</button></form></article>{% endfor %}</details>{% endfor %}</details>{% endfor %}</details>{% endfor %}<section><h2>Scan history</h2>{% for j in jobs %}<p>#{{j.id}} · {{j.state}} · {{j.done}} / {{j.total}} files · {{j.errors}} errors</p>{% else %}<p>No scans yet.</p>{% endfor %}</section><section><h2>Recent actions</h2>{% for l in logs %}<p>{{l.ts}} {{l.action}} {{l.detail[:300]}}</p>{% endfor %}</section>'''
+ return render_template_string(TEMPLATE,screen=screen,detail=detail,show_url=lambda cat,name:'/show?'+urllib.parse.urlencode({'category':cat,'show':name}),root=str(ROOT),metas=metas,health=health,flags=flags,groups=groups,view=view,category_paths={cat:str(ROOT/pathlib.Path(next(iter(next(iter(shows.values())).values()))[0][0]['path']).relative_to(ROOT).parts[0]) for cat,shows in groups.items() if shows},category_of=lambda p:category_of(p,cats),jobs=jobs,has_english=lambda r:int(bool(flags(r)[2])),items=items,counts=counts,status=STATUS['state'],cats=cats,token=SECRET,q=q,mode=mode,page=page,total=len(items),logs=logs,access=access_mode(),mount_rw=writable())
+TEMPLATE='''<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>ScoutAnime</title><link rel="icon" href="/assets/icon.png"><style>details{margin:8px 0;padding:10px;border:1px solid #503477;border-radius:6px}summary{cursor:pointer;padding:6px}body{font:15px system-ui;background:#080c18;color:#e5e7eb;margin:30px}a{color:#41e8ef}button,input,select{padding:8px;border-radius:5px;border:1px solid #7353a1;background:#11182b;color:white}button{cursor:pointer}section,article{background:#11182b;padding:16px;border-radius:8px;margin:12px 0} .stats{display:flex;flex-wrap:wrap;gap:12px}.stats div{background:#18213a;padding:14px;border-radius:6px}small{color:#a5b4fc}form{display:inline-block;margin:5px}h1{color:#41e8ef}p{overflow-wrap:anywhere}</style><h1 style="display:flex;align-items:center;gap:12px;border-bottom:2px solid #8548d9;padding-bottom:12px"><img src="/assets/icon.png" width="60" height="60" alt="">ScoutAnime <small>v0.4.2</small></h1><nav style="display:flex;gap:18px;flex-wrap:wrap"><a href="/">Dashboard</a><a href="/library">Library</a><a href="/scanner">Scanner</a><a href="/jobs">Jobs &amp; audit</a><a href="/settings">Settings</a></nav><section><strong>Library access: {{access|default('ro')|upper}}</strong> · Mount {{'writable' if mount_rw else 'read-only or unavailable'}}<form method=post action=/access><input type=hidden name=token value="{{token}}"><button name=mode value=ro>Enable RO</button></form><form method=post action=/access onsubmit="return confirm('Enable media modifications? Back up your files first.')"><input type=hidden name=token value="{{token}}"><input type=hidden name=confirm value=yes><button name=mode value=rw {% if not mount_rw %}disabled{% endif %}>Enable RW</button></form></section><section><h2 id="state">{{status}}</h2><progress id="bar" style="width:100%"></progress><p id="telemetry"></p><p id="current"></p><form method=post action=/control><input type=hidden name=token value="{{token}}"><button name=op value=pause>Pause</button> <button name=op value=resume>Resume</button> <button name=op value=cancel>Cancel</button></form><a href="" onclick="location.reload();return false">Refresh this page</a></section><script>async function poll(){try{const r=await fetch('/status',{cache:'no-store'});if(!r.ok)return;const s=await r.json();document.querySelector('#state').textContent=s.state+(s.paused?' (paused)':'');const b=document.querySelector('#bar');if(s.phase==='discovery'){b.removeAttribute('value')}else{b.max=s.total||1;b.value=s.done||0}let elapsed=s.started?Math.max(0,((s.ended||Date.now()/1000)-s.started)):0;let speed=elapsed?(s.done||0)/elapsed:0;let eta=speed&&s.phase!=='idle'?Math.round((s.total-s.done)/speed):null;document.querySelector('#telemetry').textContent=`${s.total?Math.round(100*s.done/s.total):0}% · ${s.done||0} / ${s.total||0} files · ${s.skipped||0} unchanged · ${s.errors||0} errors · ${Math.round(elapsed)}s elapsed · ${speed.toFixed(1)} files/s`+(eta===null?'':` · ETA ${eta}s`);document.querySelector('#current').textContent=(s.phase||'')+' '+(s.current||'')}catch(e){document.querySelector('#state').textContent='Connection lost; retrying'}}poll();setInterval(poll,1000)</script><div {% if screen is defined and screen not in ("scanner","dashboard") %}hidden{% endif %}><form method=post action=/action><input type=hidden name=token value="{{token}}"><button name=op value=scan>Full library scan</button></form><section><h2>Targeted scan / integrity</h2><div id="browser"></div><form method=post action=/action><input type=hidden name=token value="{{token}}"><input name=target id=target value="{{root|default('/anime')}}" size=45><label><input type=checkbox name=force value=yes> Force rescan</label><button name=op value=scan>Scan selected target</button></form><form method=post action=/integrity><input type=hidden name=token value="{{token}}"><input name=target id=integritytarget value="{{root|default('/anime')}}" size=45><select name=level><option>quick</option><option>standard</option><option>deep</option></select><select name=backend><option>cpu</option><option>amd</option><option>intel</option><option>nvidia</option></select><input name=device value="/dev/dri/renderD128"><button>Verify selected files</button></form><script>async function browse(path){const res=await fetch('/browse?path='+encodeURIComponent(path));const d=await res.json();const box=document.getElementById('browser');box.replaceChildren();if(!res.ok){box.textContent=d.error;return}selectPath(d.path);function add(label,fn){let b=document.createElement('button');b.type='button';b.textContent=label;b.onclick=fn;box.append(b)}if(d.parent)add('↑ Parent',()=>browse(d.parent));for(const e of d.entries)add((e.directory?'📁 ':'▶ ')+e.name,()=>e.directory?browse(e.path):selectPath(e.path))}function selectPath(p){document.getElementById('target').value=p;document.getElementById('integritytarget').value=p}browse(document.getElementById('target').value);function previewMove(btn){let f=btn.form;if(!f.reportValidity())return;let t=f.elements.title.value,s=String(f.elements.season.value).padStart(2,'0'),e=String(f.elements.episode.value).padStart(2,'0'),ext=f.elements.path.value.split('.').pop();f.querySelector('output').textContent=' → '+f.elements.category.value+'/'+t+'/Season '+s+'/'+t+' - S'+s+'E'+e+'.'+ext;}async function lookupShow(btn,name){let box=btn.parentElement.querySelector('select');box.replaceChildren();try{let r=await fetch('/lookup?q='+encodeURIComponent(name));let d=await r.json();if(!r.ok)throw Error(d.error);for(let x of d.results){let o=document.createElement('option');o.value=x.id;o.textContent=(x.english||x.title)+' — '+(x.year||'?')+' — '+(x.rating||'Unknown');box.append(o)}if(!box.options.length)throw Error('No matches');}catch(e){notify(e.message)}}</script></section></div><section class=stats {% if screen is defined and screen not in ("dashboard","library") %}hidden{% endif %}>{% for k,v in counts.items() %}<div>{{k}}<h2>{{v}}</h2></div>{% endfor %}</section><div {% if screen is defined and screen not in ("library","dashboard","settings") %}hidden{% endif %}><form><input name=q value="{{q}}" placeholder="Search path"><select name=mode>{% for m in ['all','duplicates','audio','subs','unknown'] %}<option {% if m==mode %}selected{% endif %}>{{m}}</option>{% endfor %}</select><button>Filter</button></form><p>{{groups.values()|map('length')|sum}} shows · {{total}} matching files</p><section><form method=get><input type=hidden name=q value="{{q}}"><input type=hidden name=mode value="{{mode}}"><select name=view><option value=category {% if view=='category' %}selected{% endif %}>Category view</option><option value=series {% if view=='series' %}selected{% endif %}>Series view</option><option value=issues {% if view=='issues' %}selected{% endif %}>Issues view</option></select><button>Change view</button></form><details><summary>Configure categories</summary><form method=post action=/categories><input type=hidden name=token value="{{token}}"><input name=categories size=70 value="{{cats|join(', ')}}"><button>Save categories</button></form><small>Comma-separated top-level folder names. No files are moved.</small></details></section></div><script>function selectCandidates(f,checked){for(const x of f.querySelectorAll('input[name=paths]'))if(!x.closest('[hidden]'))x.checked=checked}function toggleAssigned(f,show){for(const x of f.querySelectorAll('[data-assigned]')){x.hidden=!show;if(!show)x.querySelector('input').checked=false}}document.addEventListener('click',e=>{let x=e.target;if(x.name!=='paths')return;let f=x.form, a=[...f.querySelectorAll('input[name=paths]')].filter(y=>!y.closest('[hidden]'));if(e.shiftKey&&f.lastBox&&a.includes(f.lastBox)){let i=a.indexOf(x),j=a.indexOf(f.lastBox);for(let k=Math.min(i,j);k<=Math.max(i,j);k++)a[k].checked=x.checked}f.lastBox=x});</script>{% if screen is not defined or screen in ("library","show","dashboard") %}{% for cat,shows in groups.items() %}<details class=category {% if detail %}open{% endif %}><summary><strong style="color:#41e8ef">{{cat}}</strong> · {{shows|length}} shows{% set cs=namespace(n=0) %}{% for ss in shows.values() %}{% for ee in ss.values() %}{% set cs.n=cs.n+ee|length %}{% endfor %}{% endfor %} · {{cs.n}} files</summary>{% if not detail and cat!='All series' and cat!='Unclassified' %}<form method=post action=/action><input type=hidden name=token value="{{token}}"><input type=hidden name=target value="{{category_paths.get(cat,root)}}"><button name=op value=scan>Scan category</button></form>{% endif %}{% for display_name,seasons in shows|dictsort %}{% set name=(seasons.values()|first|first)[0].show %}{% set current_category=category_of((seasons.values()|first|first)[0].path) %}{% set ns=namespace(files=0,issues=0,dubs=0,subs=0,dupes=0) %}{% for season,entries in seasons.items() %}{% set ns.files=ns.files+entries|length %}{% for r,d,e,fix,missing in entries %}{% set ns.dubs=ns.dubs+has_english(r) %}{% set ns.subs=ns.subs+(not missing)|int %}{% set ns.dupes=ns.dupes+(d or e)|int %}{% if d or e or fix or missing or r.error %}{% set ns.issues=ns.issues+1 %}{% endif %}{% endfor %}{% endfor %}<details {% if detail %}open{% endif %}><summary><strong>{% if detail is defined %}<a href="{{show_url(current_category,name)}}">{{display_name}}</a>{% else %}{{display_name}}{% endif %}</strong> · {{seasons|length}} season groups · {{ns.files}} files · {{ns.issues}} flagged · EN audio {{ns.dubs}}/{{ns.files}} · {{(metas|default({})).get(name,{}).get("rating","Rating unknown")}}</summary>{% if detail is not defined or detail %}<p><small>English audio {{ns.dubs}}/{{ns.files}} · English subtitles {{ns.subs}}/{{ns.files}} · duplicate candidates {{ns.dupes}}</small></p>{% set m=(metas|default({})).get(name) %}{% if m %}<p><strong>{{m.title}} · {{m.rating}}</strong> · Suggested category: {{m.category|default('Unclassified')}} · {{m.genres|join(', ')}}</p><p>{{m.reasons|join('; ') or 'No specific content reasons reported'}} · Other advisory categories unknown (including drugs unless manually verified).</p>{% else %}<p>Rating unknown — match metadata below.</p>{% endif %}<form method=post action=/metadata><input type=hidden name=token value="{{token}}"><input type=hidden name=show value="{{name}}"><button type=button data-show="{{name}}" onclick="lookupShow(this,this.dataset.show)">Search metadata</button><select name=id required></select><button>Save match</button></form><details><summary>Assign season / episode numbers</summary><form method=post action=/assign><input type=hidden name=token value="{{token}}"><input type=hidden name=show value="{{name}}">Season <input name=season type=number min=0 required> <small>0 = Specials</small> Starting episode <input name=episode type=number min=1 value=1 required><div><label><input type=checkbox onchange="toggleAssigned(this.form,this.checked)"> Include already assigned episodes</label><button type=button onclick="selectCandidates(this.form,true)">Select visible</button><button type=button onclick="selectCandidates(this.form,false)">Clear selection</button></div>{% for sn,files in seasons.items() %}{% for rr,dd,ee,ff,mm in files %}<div {% if rr.season is not none and rr.episode is not none %}data-assigned hidden{% endif %}><label><input type=checkbox name=paths value="{{rr.path}}">{% if rr.season is not none and rr.episode is not none %}S{{'%02d'|format(rr.season)}}E{{'%02d'|format(rr.episode)}} · {% endif %}{{rr.path}}</label></div>{% endfor %}{% endfor %}<button>Save assignments in displayed order</button></form></details>{% if detail %}
+<section><h2>Bulk operations</h2><form method=post action=/bulk/preview id=bulk-form><input type=hidden name=token value="{{token}}"><input type=hidden name=show value="{{name}}"><input type=hidden name=category value="{{current_category}}"><label>Scope <select name=scope><option value=show>Entire show</option>{% for sn in seasons %}<option value="season:{{sn if sn is not none else 'unassigned'}}">{{'Unassigned' if sn is none else 'Season %02d'|format(sn)}}</option>{% endfor %}<option value=selected>Checked episodes</option></select></label><label>Operation <select name=operation><option value=scan>Rescan</option><option value=integrity>Integrity verification</option><option value=audio>English audio / subtitle defaults</option><option value=move>Normalize folders and filenames</option></select></label><label>Destination category <select name=destination>{% for c in cats %}<option {% if c==current_category %}selected{% endif %}>{{c}}</option>{% endfor %}</select></label><label>Title <input name=title value="{{name}}"></label><label>Verification <select name=level><option>quick</option><option>standard</option><option>deep</option></select></label><label>Backend <select name=backend><option>cpu</option><option>amd</option><option>intel</option><option>nvidia</option></select></label><button>Preview operation</button></form><small>Use checkboxes below to select individual files. Media modifications require RW mode.</small></section>
+{% endif %}{% for season,entries in seasons.items() %}<details><summary>{{'Unassigned' if season is none else 'Season %02d — Specials'|format(season) if season==0 else 'Season %02d'|format(season)}} · {{entries|length}} files{% set sc=namespace(en=0) %}{% for rr,dd,ee,ff,mm in entries %}{% set sc.en=sc.en+has_english(rr) %}{% endfor %} · EN audio {{sc.en}}/{{entries|length}}</summary>{% for r,d,e,fix,missing in entries %}<article>{% if detail %}<label><input form=bulk-form type=checkbox name=paths value="{{r.path}}"> Select episode</label> {% endif %}<strong>{{"S%02dE%02d"|format(r.season,r.episode) if r.season is not none and r.episode is not none else "Unassigned"}}</strong><p>{{r.path}}</p><small>{{'Exact duplicate · ' if d else ''}}{{'Episode duplicate candidate · ' if e else ''}}{{'English default fix · ' if fix else ''}}{{'No embedded English subs · ' if missing else ''}}{{r.error}}</small><p>English audio: {{'Yes' if has_english(r) else 'No suitable tagged track'}} · English subtitles: {{'Yes' if not missing else 'No suitable embedded track'}}</p>{% if flags is defined %}{% set aa,ss,en,su=flags(r) %}<p>{% for t in aa %}Audio {{loop.index}}: {{t.get('tags',{}).get('language','unknown')}} / {{t.get('codec_name','?')}} {{'(default)' if t.get('disposition',{}).get('default') else ''}} · {% endfor %}</p>{% endif %}{% set h=(health|default({})).get(r.path) %}<p>Integrity: {{h.result if h and h.size==r.size and h.mtime==r.mtime else 'Untested or changed'}} {% if h and h.size==r.size and h.mtime==r.mtime %}— {{h.detail}}{% endif %}</p><form method=post action=/action><input type=hidden name=token value="{{token}}"><input type=hidden name=target value="{{r.path}}"><button name=op value=scan>Rescan episode</button></form><form method=post action=/action><input type=hidden name=token value="{{token}}"><input type=hidden name=path value="{{r.path}}"><button name=op value=audio {% if access != 'rw' or not mount_rw %}disabled{% endif %}>Apply English track defaults</button></form><form method=post action=/action onsubmit="return confirm('Move this episode to the selected destination?')"><input type=hidden name=token value="{{token}}"><input type=hidden name=path value="{{r.path}}"><select name=category>{% for c in cats %}<option {% if c==current_category %}selected{% endif %}>{{c}}</option>{% endfor %}</select><input name=title value="{{m.title if m else r.show}}{{' (' ~ m.year ~ ')' if m and m.year else ''}}" required placeholder="Show (year)"><input name=season type=number min=0 value="{{r.season if r.season is not none else ''}}" required placeholder=Season><input name=episode type=number min=1 value="{{r.episode if r.episode is not none else ''}}" required placeholder=Episode><button type=button onclick="previewMove(this)">Preview name</button><output></output><button name=op value=move {% if access != 'rw' or not mount_rw %}disabled{% endif %}>Approve move</button></form></article>{% endfor %}</details>{% endfor %}{% endif %}</details>{% endfor %}</details>{% endfor %}{% endif %}<section {% if screen is defined and screen not in ("jobs","dashboard") %}hidden{% endif %}><h2>Scan history</h2>{% for j in jobs %}<p>#{{j.id}} · {{j.state}} · {{j.done}} / {{j.total}} files · {{j.errors}} errors</p>{% else %}<p>No scans yet.</p>{% endfor %}</section><section {% if screen is defined and screen not in ("jobs","dashboard") %}hidden{% endif %}><h2>Recent actions</h2>{% for l in logs %}<p>{{l.ts}} {{l.action}} {{l.detail[:300]}}</p>{% endfor %}</section><dialog id="notice" style="background:#11182b;color:#e5e7eb;border:1px solid #c084fc;border-radius:10px;max-width:min(850px,90vw);max-height:85vh"><h2 id="notice-title" style="color:#41e8ef">ScoutAnime</h2><pre id="notice-body" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre><button id="notice-apply" hidden>Apply approved operation</button><button type=button onclick="document.getElementById('notice').close()">Dismiss</button></dialog><style>[hidden]{display:none!important}dialog::backdrop{background:#000a}nav{margin:16px 0}button:hover{border-color:#41e8ef}</style><script>
+function notify(message,title='ScoutAnime'){let d=document.getElementById('notice');document.getElementById('notice-title').textContent=title;document.getElementById('notice-body').textContent=message;document.getElementById('notice-apply').hidden=true;if(!d.open)d.showModal()}
+function refreshHere(message){sessionStorage.setItem('scout-return',JSON.stringify({url:location.href,scroll:scrollY,opened:[...document.querySelectorAll('details')].map(x=>x.open),message}));location.reload()}
+try{let v=JSON.parse(sessionStorage.getItem('scout-return')||'null');if(v&&v.url===location.href){sessionStorage.removeItem('scout-return');document.querySelectorAll('details').forEach((x,i)=>x.open=!!v.opened[i]);scrollTo(0,v.scroll);notify(v.message,'Operation accepted')}}catch(e){}
+document.addEventListener('submit',async e=>{let f=e.target;if(f.method.toLowerCase()!=='post'||e.defaultPrevented)return;e.preventDefault();let b=e.submitter;if(b)b.disabled=true;try{let data=new FormData(f);if(b&&b.name)data.append(b.name,b.value);let r=await fetch(f.action,{method:'POST',body:data});if(!r.ok){notify((await r.text()).slice(0,2000),'Operation unavailable');return}if(f.id==='bulk-form'){let j=await r.json();notify(j.lines.join('\\n'),'Review proposed changes');let a=document.getElementById('notice-apply');a.hidden=!j.plan||!j.can_apply;a.onclick=async()=>{a.disabled=true;try{let d=new FormData();d.set('token',f.elements.token.value);d.set('plan',j.plan);let result=await fetch('/bulk/apply',{method:'POST',body:d});if(!result.ok){notify(await result.text(),'Operation unavailable');return}refreshHere('Job started. Follow progress above or in Jobs.')}catch(err){notify(err.message,'Connection error')}finally{a.disabled=false}};return}refreshHere('Request accepted. Check job status for background operations.')}catch(err){notify(err.message,'Connection error')}finally{if(b)b.disabled=false}});
+</script>'''
 def scheduler():
  interval=int(os.getenv('SCAN_INTERVAL_HOURS','0'))
  if interval>0:
@@ -334,11 +352,11 @@ def verify(p,level,backend='cpu',device='/dev/dri/renderD128'):
   return ('Sampled' if level=='standard' else 'Decoded'), 'Backend: '+used+'; completeness not guaranteed'
  except subprocess.TimeoutExpired:return 'Inconclusive','Verification timed out'
  except Exception as e:return 'Inconclusive',str(e)
-def integrity_job(target,level,backend,device):
+def integrity_job(target,level,backend,device,selected=None):
  started=time.time();CANCEL.clear();PAUSE.clear();STATUS.update(state='Integrity verification',phase='verify',done=0,total=0,errors=0,skipped=0,started=started,ended=None,current='')
  try:
   with db() as c:rows=c.execute('SELECT * FROM media ORDER BY path').fetchall()
-  rows=[r for r in rows if pathlib.Path(r['path'])==target or target in pathlib.Path(r['path']).parents];STATUS['total']=len(rows)
+  rows=[r for r in rows if (r['path'] in selected if selected is not None else pathlib.Path(r['path'])==target or target in pathlib.Path(r['path']).parents)];STATUS['total']=len(rows)
   for r in rows:
    while PAUSE.is_set() and not CANCEL.is_set():time.sleep(.2)
    if CANCEL.is_set():break
@@ -360,6 +378,152 @@ def integrity():
  if level not in ('quick','standard','deep') or backend not in ('cpu','amd','intel','nvidia') or not re.fullmatch(r'/dev/dri/renderD\d+',device):return 'Invalid settings',400
  if not LOCK.acquire(False):return 'Job active',409
  STATUS.update(state='Starting integrity check',phase='verify');threading.Thread(target=integrity_job,args=(target,level,backend,device),daemon=True).start();return redirect('/')
+
+# Bulk previews are signed and expire; apply revalidates the exact reviewed files.
+def bulk_rows(form):
+ cat=form.get('category'); show=form.get('show'); scope=form.get('scope','show')
+ if cat not in categories() or show is None:raise ValueError('Invalid show scope')
+ with db() as c:rows=[r for r in c.execute('SELECT * FROM media WHERE show=? ORDER BY path',(show,)) if category_of(r['path'])==cat]
+ if scope=='selected':
+  paths=set(form.getlist('paths')); rows=[r for r in rows if r['path'] in paths]
+  if len(rows)!=len(paths):raise ValueError('Selection outside show')
+ elif scope.startswith('season:'):
+  val=scope.split(':',1)[1]; rows=[r for r in rows if r['season'] is None or r['episode'] is None] if val=='unassigned' else [r for r in rows if r['season']==int(val) and r['episode'] is not None]
+ elif scope!='show':raise ValueError('Invalid scope')
+ if not rows:raise ValueError('No files selected')
+ return rows
+
+def bulk_destination(r,title,cat):
+ if cat not in categories() or not title or title.startswith(('.','_')) or any(x in title for x in ('/','\\','\x00')):raise ValueError('Invalid destination')
+ if r['season'] is None or r['episode'] is None or not 0<=r['season']<=999 or not 1<=r['episode']<=9999:raise ValueError('Assign season and episode first')
+ p=fresh(r); dest=safe(ROOT/cat/title/f"Season {r['season']:02}"/f"{title} - S{r['season']:02}E{r['episode']:02}{p.suffix.lower()}")
+ if dest==p:return dest
+ if dest.exists():raise ValueError('Destination already exists')
+ with db() as c:
+  if c.execute('SELECT 1 FROM media WHERE path=?',(str(dest),)).fetchone():raise ValueError('Destination already indexed; rescan first')
+ if any(x.is_file() and x!=p and x.name.startswith(p.stem+'.') for x in p.parent.iterdir()):raise ValueError('Possible sidecar files; move manually')
+ return dest
+
+def audio_command(r,p):
+ if p.suffix.lower()!='.mkv':raise ValueError('Only MKV editing supported')
+ a,s,en,sub=flags(r);cmd=['mkvpropedit',str(p)]
+ for group,typ,chosen in [(a,'a',en[0] if en else None),(s,'s',sub[0] if sub and not en else None)]:
+  if chosen:
+   for i,t in enumerate(group,1):
+    if bool(t.get('disposition',{}).get('default'))!=bool(t==chosen):cmd+=['--edit',f'track:{typ}{i}','--set',f'flag-default={int(t==chosen)}']
+ return cmd
+
+def build_plan(rows,operation,cat,title,level,backend):
+ if operation not in ('scan','integrity','audio','move') or level not in ('quick','standard','deep') or backend not in ('cpu','amd','intel','nvidia'):raise ValueError('Invalid operation settings')
+ actions=[];lines=[];destinations=set();blocked=0
+ for r in rows:
+  try:
+   p=fresh(r) if operation!='scan' else safe(r['path'])
+   if not p.is_file():raise ValueError('File missing')
+   entry={'path':str(p),'size':r['size'],'mtime':r['mtime'],'season':r['season'],'episode':r['episode'],'show':r['show']}
+   if operation=='move':
+    dest=bulk_destination(r,title,cat)
+    if dest==p:lines.append('SKIP (already named): '+str(p));continue
+    if str(dest) in destinations:raise ValueError('Conflicting destination within selection')
+    destinations.add(str(dest));entry['dest']=str(dest);lines.append(str(p)+' → '+str(dest))
+   elif operation=='audio':
+    if len(audio_command(r,p))==2:lines.append('SKIP (no eligible change): '+str(p));continue
+    lines.append('Set English defaults: '+str(p))
+   else:lines.append(operation+' '+str(p))
+   actions.append(entry)
+  except (ValueError,OSError) as e:blocked+=1;lines.append('BLOCKED: '+r['path']+' — '+str(e))
+ return {'operation':operation,'category':cat,'title':title,'level':level,'backend':backend,'actions':actions},lines,blocked
+
+def sign_plan(plan):
+ raw=base64.urlsafe_b64encode(json.dumps(dict(plan,expires=time.time()+900),separators=(',',':')).encode()).decode()
+ return raw+'.'+hmac.new(SECRET.encode(),raw.encode(),hashlib.sha256).hexdigest()
+
+def read_plan(token):
+ raw,sig=token.rsplit('.',1)
+ if not hmac.compare_digest(sig,hmac.new(SECRET.encode(),raw.encode(),hashlib.sha256).hexdigest()):raise ValueError('Invalid preview signature')
+ plan=json.loads(base64.urlsafe_b64decode(raw))
+ if plan['expires']<time.time():raise ValueError('Preview expired; create a new preview')
+ return plan
+
+@app.post('/bulk/preview')
+def bulk_preview():
+ try:
+  f=request.form;plan,lines,blocked=build_plan(bulk_rows(f),f.get('operation'),f.get('destination'),f.get('title','').strip(),f.get('level','quick'),f.get('backend','cpu'))
+  rw=plan['operation'] in ('audio','move');can=bool(plan['actions']) and not blocked and (not rw or access_mode()=='rw' and writable())
+  return {'lines':[f"{len(plan['actions'])} actions · {blocked} blocked" ]+(['Enable RW mode before applying media changes.'] if rw and not can and not blocked else [])+lines,'plan':sign_plan(plan) if can else None,'can_apply':can}
+ except Exception as e:return str(e),400
+
+def validate_plan(plan):
+ with db() as c:
+  rows=[]
+  for entry in plan['actions']:
+   r=c.execute('SELECT * FROM media WHERE path=?',(entry['path'],)).fetchone()
+   if not r or any(r[k]!=entry[k] for k in ('size','mtime','season','episode','show')):raise ValueError('Library changed; create a new preview')
+   rows.append(r)
+ new,_,blocked=build_plan(rows,plan['operation'],plan['category'],plan['title'],plan['level'],plan['backend'])
+ if blocked or new['actions']!=plan['actions']:raise ValueError('Files or destinations changed; create a new preview')
+ return rows
+
+def apply_one(r,plan):
+ p=fresh(r);require_rw(p)
+ if plan['operation']=='audio':
+  cmd=audio_command(r,p)
+  if len(cmd)==2:return
+  audit('audio-before',json.dumps({'path':str(p),'tracks':json.loads(r['tracks'])}))
+  subprocess.run(cmd,check=True,timeout=120)
+  st=p.stat();tracks=probe(p)
+  # A changed file must be rehashed before it can participate in exact duplicate detection.
+  with db() as c:c.execute("UPDATE media SET size=?,mtime=?,sha='',tracks=? WHERE path=?",(st.st_size,st.st_mtime_ns,json.dumps(tracks),str(p)))
+  audit('audio',str(p));return
+ dest=bulk_destination(r,plan['title'],plan['category']);require_rw(p.parent)
+ if dest==p:return
+ dest.parent.mkdir(parents=True,exist_ok=True);require_rw(dest.parent)
+ audit('move-before',json.dumps([str(p),str(dest)]));os.link(p,dest)
+ try:
+  # Keep original until the database transaction commits; never overwrite another file.
+  with db() as c:
+   c.execute('UPDATE media SET path=?,show=? WHERE path=?',(str(dest),plan['title'],str(p)))
+   c.execute('DELETE FROM assignments WHERE path=?',(str(p),));c.execute('INSERT OR REPLACE INTO assignments VALUES(?,?,?)',(str(dest),r['season'],r['episode']))
+   c.execute('UPDATE OR REPLACE health SET path=? WHERE path=?',(str(dest),str(p)))
+ except Exception:
+  dest.unlink();raise
+ p.unlink();audit('move',json.dumps([str(p),str(dest)]))
+
+def bulk_worker(plan):
+ started=time.time();jid=None;CANCEL.clear();PAUSE.clear();STATUS.update(state='Bulk '+plan['operation'],phase='bulk',started=started,ended=None,done=0,total=len(plan['actions']),errors=0,skipped=0,current='')
+ try:
+  with db() as c:jid=c.execute("INSERT INTO jobs(started,state,done,total,errors) VALUES(?,'Running',0,?,0)",(started,len(plan['actions']))).lastrowid
+  for entry in plan['actions']:
+   while PAUSE.is_set() and not CANCEL.is_set():time.sleep(.2)
+   if CANCEL.is_set():break
+   STATUS['current']=entry['path']
+   try:
+    with db() as c:r=c.execute('SELECT * FROM media WHERE path=?',(entry['path'],)).fetchone()
+    if not r or any(r[k]!=entry[k] for k in ('size','mtime','season','episode','show')):raise ValueError('Record changed since preview')
+    apply_one(r,plan)
+   except Exception as e:STATUS['errors']+=1;audit('bulk-error',entry['path']+': '+str(e))
+   STATUS['done']+=1
+  STATUS['state']='Cancelled' if CANCEL.is_set() else 'Bulk job complete' if not STATUS['errors'] else 'Bulk job complete with errors'
+ except Exception as e:STATUS['state']='Bulk job failed: '+str(e)
+ finally:
+  STATUS.update(phase='idle',ended=time.time(),current='')
+  try:
+   if jid is not None:
+    with db() as c:c.execute('UPDATE jobs SET ended=?,state=?,done=?,total=?,errors=? WHERE id=?',(STATUS['ended'],STATUS['state'],STATUS['done'],STATUS['total'],STATUS['errors'],jid))
+  finally:LOCK.release()
+
+@app.post('/bulk/apply')
+def bulk_apply():
+ if not LOCK.acquire(False):return 'Scan or operation in progress',409
+ try:
+  plan=read_plan(request.form.get('plan',''));validate_plan(plan)
+  op=plan['operation'];paths=[x['path'] for x in plan['actions']]
+  if op in ('audio','move'):require_rw(ROOT)
+  target,args=(scan,(True,ROOT,True,paths)) if op=='scan' else (integrity_job,(ROOT,plan['level'],plan['backend'],'/dev/dri/renderD128',set(paths))) if op=='integrity' else (bulk_worker,(plan,))
+  STATUS.update(state='Starting '+op,phase='starting',done=0,total=len(paths),errors=0)
+  threading.Thread(target=target,args=args,daemon=True).start()
+ except Exception as e:LOCK.release();STATUS.update(phase='idle');return str(e),400
+ return {'started':True}
 
 if __name__=='__main__':
  threading.Thread(target=scheduler,daemon=True).start();app.run(host='0.0.0.0',port=8099,threaded=True)

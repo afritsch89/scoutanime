@@ -98,3 +98,35 @@ with tempfile.TemporaryDirectory() as tmp:
  with app.db() as c:assert tuple(c.execute('SELECT season,episode FROM media WHERE path=?',(path,)).fetchone())==(0,2)
  assert app.parse(app.ROOT/'Ecchi'/'Example'/'Season 01'/'[Group]Example_-_02_-_Title.mkv')==('Example',1,2)
  print('PASS: category isolation, numeric ordering, specials, hidden assigned files, category defaults, assignment collision prevention, underscore parser')
+
+with tempfile.TemporaryDirectory() as tmp:
+ root=pathlib.Path(tmp);app.ROOT=root/'anime';app.ROOT.mkdir();app.DB=root/'bulk.db'
+ with app.db() as c:
+  c.executescript('''CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE media(path TEXT PRIMARY KEY,size INTEGER,mtime INTEGER,sha TEXT,tracks TEXT,show TEXT,season INTEGER,episode INTEGER,error TEXT); CREATE TABLE assignments(path TEXT PRIMARY KEY,season INTEGER,episode INTEGER); CREATE TABLE health(path TEXT PRIMARY KEY,size INTEGER,mtime INTEGER,level TEXT,result TEXT,detail TEXT); CREATE TABLE log(ts TEXT DEFAULT CURRENT_TIMESTAMP,action TEXT,detail TEXT);''')
+  c.execute("INSERT INTO settings VALUES('access','ro')")
+  for cat,season,ep in [('Ecchi',0,1),('Ecchi',1,1),('Family',1,1)]:
+   p=app.ROOT/cat/'Example'/f'raw-{season}-{ep}.mkv';p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(b'example');st=p.stat()
+   c.execute('INSERT INTO media VALUES(?,?,?,?,?,?,?,?,?)',(str(p),st.st_size,st.st_mtime_ns,'hash','[]','Example',season,ep,''))
+ rows=app.bulk_rows(Form(category='Ecchi',show='Example',scope='show'));assert len(rows)==2
+ assert len(app.bulk_rows(Form(category='Ecchi',show='Example',scope='season:0')))==1
+ plan,lines,blocked=app.build_plan(rows,'move','Ecchi','Example','quick','cpu');assert len(plan['actions'])==2 and not blocked
+ assert app.validate_plan(app.read_plan(app.sign_plan(plan)))
+ try:app.read_plan(app.sign_plan(plan)+'x');raise AssertionError('signature bypass')
+ except ValueError:pass
+ try:app.apply_one(rows[0],plan);raise AssertionError('RO bypass')
+ except ValueError:pass
+ dest=pathlib.Path(plan['actions'][0]['dest']);dest.parent.mkdir(parents=True);dest.write_bytes(b'existing')
+ assert app.build_plan(rows,'move','Ecchi','Example','quick','cpu')[2]==1
+ try:app.validate_plan(plan);raise AssertionError('stale collision bypass')
+ except ValueError:pass
+ assert dest.read_bytes()==b'existing';dest.unlink()
+ with app.db() as c:c.execute("UPDATE settings SET value='rw' WHERE key='access'")
+ app.apply_one(rows[0],plan);assert dest.read_bytes()==b'example' and not pathlib.Path(rows[0]['path']).exists()
+ with app.db() as c:assert c.execute('SELECT 1 FROM media WHERE path=?',(str(dest),)).fetchone()
+ groups=app.group_library([(r,False,False,False,False) for r in rows],app.CATS)
+ args=dict(groups=groups,category_of=app.category_of,category_paths={},view='category',jobs=[],has_english=lambda r:0,counts={},status='Idle',cats=app.CATS,token='test',q='',mode='all',total=2,logs=[],show_url=lambda c,n:'/show?example')
+ html=Environment(autoescape=True).from_string(app.TEMPLATE).render(**args,detail=True,screen='show')
+ assert 'id=bulk-form' in html and 'Season 00 — Specials' in html and 'notice-apply' in html
+ html=Environment(autoescape=True).from_string(app.TEMPLATE).render(**args,detail=False,screen='library')
+ assert 'id=bulk-form' not in html and '/show?example' in html and 'Approve move' not in html
+ print('PASS: scoped bulk selection, signed preview, RO enforcement, stale collision rejection, actual safe rename, show/library templates')
