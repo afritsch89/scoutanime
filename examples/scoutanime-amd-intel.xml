@@ -7,15 +7,16 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/afritsch89/scoutanime/issues</Support>
   <Project>https://github.com/afritsch89/scoutanime</Project>
-  <Overview>Scan, inspect and organize anime libraries. Development preview with GUI read-only/read-write controls, duplicate detection, language audits and live scan progress, targeted scans, metadata and integrity checks. Optional GPU setup is documented in the README. AMD/Intel variant: add host render/video supplemental group IDs to Extra Parameters if needed.</Overview>
+  <Overview>Scan, inspect and organize anime libraries. Development preview with Safe Mode controls, duplicate detection, language audits and live scan progress, targeted scans, metadata and integrity checks. Optional GPU setup is documented in the README. AMD/Intel variant: add host render/video supplemental group IDs to Extra Parameters if needed.</Overview>
   <Category>MediaApp:Video Tools:</Category>
   <WebUI>http://[IP]:[PORT:8099]/</WebUI>
   <Icon>https://raw.githubusercontent.com/afritsch89/scoutanime/main/assets/icon.png</Icon>
-  <ExtraParams>--user=99:100 --device=/dev/dri:/dev/dri</ExtraParams>
+  <ExtraParams>--user=99:100</ExtraParams>
   <Config Name="WebUI Port" Target="8099" Default="8099" Mode="tcp" Description="HTTP web interface" Type="Port" Display="always" Required="true" Mask="false">8099</Config>
   <Config Name="Appdata" Target="/config" Default="/mnt/user/appdata/scoutanime" Mode="rw" Description="Persistent database; must be writable by UID 99 GID 100" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/scoutanime</Config>
-  <Config Name="Anime Library" Target="/anime" Default="/mnt/user/media_share/anime" Mode="rw" Description="Anime library; ScoutAnime defaults to application read-only mode" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/media_share/anime</Config>
-  <Config Name="Administrator Username" Target="SCOUT_USER" Default="admin" Mode="" Description="HTTP basic authentication username" Type="Variable" Display="always" Required="true" Mask="false">admin</Config>
-  <Config Name="Administrator Password" Target="SCOUT_PASSWORD" Default="" Mode="" Description="Choose a strong password before starting" Type="Variable" Display="always" Required="true" Mask="true" />
+  <Config Name="Anime Library" Target="/anime" Default="/mnt/user/media_share/anime" Mode="rw" Description="Anime library; Safe Mode prevents application writes by default" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/media_share/anime</Config>
+  <Config Name="Administrator Username" Target="SCOUT_USER" Default="admin" Mode="" Description="Optional legacy bootstrap only; persisted credentials take precedence. Leave password blank for first-run setup." Type="Variable" Display="advanced" Required="false" Mask="false">admin</Config>
+  <Config Name="Administrator Password" Target="SCOUT_PASSWORD" Default="" Mode="" Description="Optional legacy bootstrap only; persisted credentials take precedence. Leave password blank for first-run setup." Type="Variable" Display="advanced" Required="false" Mask="true" />
   <Config Name="Scan Interval Hours" Target="SCAN_INTERVAL_HOURS" Default="0" Mode="" Description="Zero disables scheduled scanning" Type="Variable" Display="advanced" Required="false" Mask="false">0</Config>
+  <Config Name="AMD / Intel GPU Device" Target="/dev/dri" Default="/dev/dri" Mode="" Description="GPU device mapping for VAAPI; requires host device and group permissions" Type="Device" Display="advanced" Required="true" Mask="false">/dev/dri</Config>
 </Container>

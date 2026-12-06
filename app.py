@@ -2,34 +2,47 @@ import hmac, base64, secrets, os, sqlite3, hashlib, json, re, subprocess, thread
 from flask import Flask, request, redirect, render_template_string, abort, send_from_directory
 from werkzeug.security import check_password_hash, generate_password_hash
 from functools import wraps
+import config_service as cfg
+import normalization as norm
 app=Flask(__name__)
 ROOT=pathlib.Path(os.getenv('LIBRARY','/anime')).resolve(); DATA=pathlib.Path(os.getenv('CONFIG_DIR','/config')); DATA.mkdir(exist_ok=True)
-DB=DATA/'scout.db'; LOCK=threading.Lock(); STATUS={'state':'Idle','phase':'idle','done':0,'total':0}; CANCEL=threading.Event(); PAUSE=threading.Event()
+DATA=DATA.resolve()
+if DATA.is_relative_to(ROOT) or ROOT.is_relative_to(DATA):raise RuntimeError('Configuration and media directories must not overlap')
+DB=DATA/'scout.db'; LOCK=threading.Lock(); STATUS={'state':'Idle','phase':'idle','done':0,'total':0}; CANCEL=threading.Event(); PAUSE=threading.Event(); QUEUE_CONTEXT=threading.local()
 CATS=['Kids','Family','Teen','Mature','Ecchi','Adult','Unclassified']
 EXT={'.mkv','.mp4','.avi','.m4v','.webm','.mov','.ts'}
 def db():
  c=sqlite3.connect(DB,timeout=30); c.row_factory=sqlite3.Row; return c
+if DB.exists() and DB.stat().st_size:
+ with db() as c:previous_schema=c.execute('PRAGMA user_version').fetchone()[0]
+ if previous_schema<5:cfg.backup(DB,DATA/'backups')
 with db() as c:
  c.executescript('''CREATE TABLE IF NOT EXISTS media(path TEXT PRIMARY KEY,size INTEGER,mtime INTEGER,sha TEXT,tracks TEXT,show TEXT,season INTEGER,episode INTEGER,error TEXT); CREATE TABLE IF NOT EXISTS log(ts TEXT DEFAULT CURRENT_TIMESTAMP, action TEXT, detail TEXT); CREATE TABLE IF NOT EXISTS overrides(show TEXT PRIMARY KEY,title TEXT,category TEXT);''')
 with db() as c:
  c.execute('CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, started REAL, ended REAL, state TEXT, done INTEGER, total INTEGER, errors INTEGER)')
  c.execute("UPDATE jobs SET state='Interrupted',ended=? WHERE ended IS NULL",(time.time(),))
-PASSWORD=os.getenv('SCOUT_PASSWORD',''); USER=os.getenv('SCOUT_USER','admin')
-if not PASSWORD: raise RuntimeError('Set SCOUT_PASSWORD before starting')
 with db() as c:
  c.execute('CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
  c.execute("INSERT OR IGNORE INTO settings VALUES('access','ro')")
  c.execute("INSERT OR IGNORE INTO settings VALUES('csrf',?)",(secrets.token_hex(32),))
  SECRET=c.execute("SELECT value FROM settings WHERE key='csrf'").fetchone()[0]
+ cfg.initialize(c,os.getenv('SCOUT_USER','admin'),os.getenv('SCOUT_PASSWORD',''))
+MOUNT_ROOT=ROOT
+with db() as c:
+ stored=cfg.get_setting(c,'library_root')
+ if stored:
+  candidate=pathlib.Path(stored).resolve()
+  if candidate.is_relative_to(MOUNT_ROOT):ROOT=candidate
 with db() as c:
  c.executescript("""CREATE TABLE IF NOT EXISTS metadata(show TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS assignments(path TEXT PRIMARY KEY, season INTEGER NOT NULL, episode INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS health(path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, level TEXT, result TEXT, detail TEXT);""")
 def access_mode():
  with db() as c:return c.execute("SELECT value FROM settings WHERE key='access'").fetchone()[0]
-def writable(p=ROOT):
+def writable(p=None):
+ p=ROOT if p is None else p
  try:return p.exists() and not (os.statvfs(p).f_flag & os.ST_RDONLY) and os.access(p,os.W_OK)
  except OSError:return False
 def require_rw(p):
- if access_mode()!='rw':raise ValueError('Library is in RO mode; enable RW first')
+ if access_mode()!='rw':raise ValueError('Safe Mode is enabled; disable it before modifying media')
  if not writable(ROOT) or not writable(p):raise ValueError('Filesystem is read-only or permissions deny writing')
 @app.post('/access')
 def change_access():
@@ -37,17 +50,113 @@ def change_access():
  try:
   mode=request.form.get('mode')
   if mode not in ('ro','rw'):return 'Invalid access mode',400
-  if mode=='rw' and (request.form.get('confirm')!='yes' or not writable()):return 'RW requires confirmation and a writable mount',400
+  if mode=='rw' and (request.form.get('confirm')!='yes' or not writable()):return 'Disabling Safe Mode requires confirmation and a writable mount',400
   with db() as c:
    c.execute("UPDATE settings SET value=? WHERE key='access'",(mode,))
    c.execute('INSERT INTO log(action,detail) VALUES(?,?)',('access-mode',mode))
   return redirect('/')
  finally:LOCK.release()
+def setting(key,default=None):
+ with db() as c:return cfg.get_setting(c,key,default)
+def setup_notice():
+ token=setting('setup_token')
+ if token:print('ScoutAnime first-run setup code: '+token,flush=True)
 @app.before_request
 def auth():
+ stored=setting('admin_hash')
+ if not stored:
+  if request.path=='/setup' or request.path.startswith('/assets/'):return
+  return redirect('/setup')
  a=request.authorization
- if not a or a.username!=USER or not __import__('hmac').compare_digest(a.password,PASSWORD): return ('Authentication required',401,{'WWW-Authenticate':'Basic realm="ScoutAnime"'})
- if request.method=='POST' and request.form.get('token')!=SECRET: abort(403)
+ if not a or a.username!=setting('admin_user') or not cfg.verify_password(a.password or '',stored):return ('Authentication required',401,{'WWW-Authenticate':'Basic realm="ScoutAnime"'})
+ if request.method=='POST' and not hmac.compare_digest(request.form.get('token',''),SECRET):abort(403)
+
+SETUP_HTML=(pathlib.Path(__file__).parent/'web'/'setup.html').read_text(encoding='utf-8')
+@app.get('/setup')
+@app.post('/setup')
+def setup():
+ global ROOT
+ if setting('admin_hash'):return redirect('/')
+ if request.method=='GET':return render_template_string(SETUP_HTML,root=str(ROOT))
+ if not LOCK.acquire(False):return 'Operation in progress',409
+ try:
+  with db() as c:
+   if cfg.get_setting(c,'admin_hash'):return redirect('/')
+   expected=cfg.get_setting(c,'setup_token','')
+   if not expected or not hmac.compare_digest(request.form.get('code',''),expected):return 'Invalid setup code',403
+   user=request.form.get('user','').strip();pw=request.form.get('password','')
+   if not user or ':' in user or len(user)>80 or not 12<=len(pw)<=1024 or pw!=request.form.get('confirm'):return 'Invalid username or password confirmation',400
+   target=pathlib.Path(request.form.get('library',str(ROOT))).resolve()
+   if not target.is_relative_to(MOUNT_ROOT) or not target.is_dir():return 'Choose a directory within the mounted library',400
+   if target!=ROOT and c.execute('SELECT 1 FROM media LIMIT 1').fetchone():return 'Purge the old library index before changing the directory',400
+   cfg.put(c,'admin_user',user);cfg.put(c,'admin_hash',cfg.hash_password(pw));cfg.put(c,'library_root',str(target));cfg.put(c,'access','ro');c.execute("DELETE FROM settings WHERE key='setup_token'")
+  ROOT=target;return redirect('/')
+ finally:LOCK.release()
+
+@app.post('/account')
+def account():
+ if not LOCK.acquire(False):return 'Operation in progress',409
+ try:
+  user=request.form.get('user','').strip();pw=request.form.get('password','')
+  if not cfg.verify_password(request.form.get('current',''),setting('admin_hash')):return 'Current password incorrect',403
+  if not user or ':' in user or len(user)>80 or not 12<=len(pw)<=1024 or pw!=request.form.get('confirm'):return 'Invalid username or password confirmation',400
+  with db() as c:cfg.put(c,'admin_user',user);cfg.put(c,'admin_hash',cfg.hash_password(pw))
+  return {'updated':True}
+ finally:LOCK.release()
+
+@app.post('/directories')
+def directories():
+ global ROOT
+ if not LOCK.acquire(False):return 'Operation in progress',409
+ try:
+  target=pathlib.Path(request.form.get('library','')).resolve()
+  if not target.is_relative_to(MOUNT_ROOT) or not target.is_dir():return 'Choose a directory within the mounted library',400
+  with db() as c:
+   if target!=ROOT and c.execute('SELECT 1 FROM media LIMIT 1').fetchone():return 'Purge library index before changing the directory',400
+   cfg.put(c,'library_root',str(target));cfg.put(c,'access','ro')
+  ROOT=target;return redirect('/settings')
+ finally:LOCK.release()
+
+@app.post('/database/reset')
+def reset_database():
+ global SECRET,ROOT
+ mode=request.form.get('mode');expected={'purge':'PURGE','factory':'RESET'}.get(mode)
+ if not expected or request.form.get('confirmation')!=expected:return 'Typed confirmation required',400
+ if not cfg.verify_password(request.form.get('password',''),setting('admin_hash')):return 'Current password incorrect',403
+ if not LOCK.acquire(False):return 'Operation in progress; finish or cancel the active job first',409
+ try:
+  with db() as c:
+   cfg.reset(c,mode=='factory');new_secret=cfg.get_setting(c,'csrf')
+  SECRET=new_secret;STATUS.clear();STATUS.update(state='Idle',phase='idle',done=0,total=0);CANCEL.clear();PAUSE.clear()
+  if mode=='factory':ROOT=MOUNT_ROOT;setup_notice();return redirect('/setup')
+  return redirect('/settings')
+ finally:LOCK.release()
+
+@app.post('/database/maintenance')
+def database_maintenance():
+ if not LOCK.acquire(False):return 'Operation in progress',409
+ try:
+  op=request.form.get('op')
+  if op=='backup':cfg.backup(DB,DATA/'backups')
+  elif op in ('check','optimize'):
+   with db() as c:
+    if op=='optimize':c.execute('VACUUM')
+    if c.execute('PRAGMA integrity_check').fetchone()[0]!='ok':return 'Database integrity check failed',500
+  else:return 'Unknown operation',400
+  return redirect('/settings')
+ finally:LOCK.release()
+@app.get('/database/backup/<name>')
+def download_backup(name):
+ if not re.fullmatch(r'scout-\d{8}-\d{6}-[0-9a-f]{6}\.db',name):abort(404)
+ return send_from_directory(DATA/'backups',name,as_attachment=True)
+
+@app.get('/diagnostics')
+def diagnostics():
+ def command(args):
+  try:
+   r=subprocess.run(args,capture_output=True,text=True,timeout=8);return {'exit':r.returncode,'output':(r.stdout+r.stderr)[-4000:]}
+  except Exception as e:return {'error':str(e)}
+ return {'version':'0.4.3','library_mounted':ROOT.is_dir(),'mount_writable':writable(),'safe_mode':access_mode()!='rw','render_devices':[str(p) for p in pathlib.Path('/dev/dri').glob('renderD*')],'ffmpeg':command(['ffmpeg','-hwaccels']),'vaapi':command(['vainfo','--display','drm','--device','/dev/dri/renderD128']),'nvidia':command(['nvidia-smi','--query-gpu=name,driver_version','--format=csv,noheader'])}
 def safe(p):
  p=pathlib.Path(p).resolve(); p.relative_to(ROOT); return p
 def audit(action,detail):
@@ -92,18 +201,17 @@ def save_categories():
  finally:LOCK.release()
 
 def parse(p):
- parts=list(p.relative_to(ROOT).parts); parents=[x for x in parts[:-1] if x.casefold() not in {c.casefold() for c in categories()} and not re.fullmatch(r'Season\s*\d+|S\d+|Specials|\d{1,2}',x,re.I)]
+ parts=list(p.relative_to(ROOT).parts); cats={c.casefold() for c in categories()}; offset=1 if len(parts)>1 and parts[0].casefold() in cats else 0; parents=parts[offset:-1]; season_dirs=parents[1:]
  m=re.search(r'\bS(\d+)E(\d+)\b',p.stem,re.I)
  if m and not re.search(r'S\d+E\d+(?:E\d+|-E?\d+)',p.stem,re.I):return (parents[0] if parents else p.stem[:m.start()].strip(' -._'),int(m[1]),int(m[2]))
  name=parents[0] if parents else ''
  if re.search(r'S\d+E\d+(?:E\d+|-E?\d+)',p.stem,re.I):return name,None,None
  m=re.search(r'(?<!\d)(\d{1,3})x(\d{1,4})(?!\d)',p.stem,re.I)
  if m:return name,int(m[1]),int(m[2])
- season=next((int(m[1]) for part in reversed(parts[:-1]) if (m:=re.fullmatch(r'(?:Season\s*|S)?(\d{1,3})',part,re.I))),None)
- if season is None and any(x.casefold()=='specials' for x in parts[:-1]):season=0
+ season=next((n for part in reversed(season_dirs) if (n:=norm.season_number(part)) is not None),None)
  m=re.search(r'(?:^|[ _]-[ _])(\d{1,4})(?:v\d+)?(?:[ _]|$|\[)',p.stem,re.I)
  return name,season,int(m[1]) if m else None
-def scan(reserved=False,target=None,force=False,selected=None):
+def scan(reserved=False,target=None,force=False,selected=None,verify_after=None):
  if not reserved and not LOCK.acquire(False):return
  CANCEL.clear(); PAUSE.clear(); started=time.time(); jid=None
  STATUS.update(state='Discovering files',phase='discovery',done=0,total=0,errors=0,skipped=0,current='',started=started,ended=None)
@@ -169,7 +277,9 @@ def scan(reserved=False,target=None,force=False,selected=None):
   try:
    if jid is not None:
     with db() as c:c.execute('UPDATE jobs SET ended=?,state=?,done=?,total=?,errors=? WHERE id=?',(STATUS['ended'],STATUS['state'],STATUS['done'],STATUS['total'],STATUS['errors'],jid))
-  finally:LOCK.release()
+  finally:
+   if verify_after and STATUS['state']=='Scan complete' and not CANCEL.is_set():integrity_job(target,*verify_after)
+   else:release_job()
 @app.get('/status')
 def status():
  return dict(STATUS,paused=PAUSE.is_set() and STATUS['phase']!='idle',busy=LOCK.locked())
@@ -216,7 +326,7 @@ def action():
   elif op=='move':
    cat=request.form['category']; title=request.form['title'].strip(); season=int(request.form['season']); ep=int(request.form['episode'])
    if cat not in categories() or not title or any(x in title for x in ('/','\\','\x00')) or title in ('.','..') or title.startswith(('.', '_')) or not 0<=season<=999 or not 1<=ep<=9999:raise ValueError('Invalid destination')
-   dest=safe(ROOT/cat/title/f'Season {season:02}'/f'{title} - S{season:02}E{ep:02}{p.suffix.lower()}')
+   dest=safe(ROOT/cat/title/norm.season_name(season)/f'{title} - S{season:02}E{ep:02}{p.suffix.lower()}')
    if dest.exists():raise ValueError('Destination already exists')
    if any(x.is_file() and x!=p and x.name.startswith(p.stem+'.') for x in p.parent.iterdir()):raise ValueError('Possible sidecar files; move manually to preserve them')
    require_rw(p.parent); dest.parent.mkdir(parents=True,exist_ok=True); audit('move-before',json.dumps([str(p),str(dest)]));os.link(p,dest);p.unlink();audit('move',json.dumps([str(p),str(dest)]))
@@ -243,16 +353,22 @@ def lookup():
 @app.get('/jobs')
 @app.get('/scanner')
 @app.get('/settings')
+@app.get('/issues')
 def index():
  q=request.args.get('q',''); page=max(0,request.args.get('page',0,type=int)); mode=request.args.get('mode','all')
  with db() as c:
-  rows=c.execute('SELECT * FROM media WHERE path LIKE ? ORDER BY path',('%'+q+'%',)).fetchall(); hashes={r[0] for r in c.execute("SELECT sha FROM media WHERE sha!='' GROUP BY sha HAVING count(*)>1")}; episodes={tuple(r) for r in c.execute("SELECT lower(show),season,episode FROM media WHERE show!='' AND season IS NOT NULL GROUP BY lower(show),season,episode HAVING count(*)>1")}; logs=c.execute('SELECT * FROM log ORDER BY rowid DESC LIMIT 15').fetchall()
- items=[]; counts={'Files':len(rows),'Exact duplicate files':0,'Episode candidates':0,'English default fixes':0,'No embedded English subs':0,'Unparsed episodes':0}
+  rows=c.execute('SELECT * FROM media WHERE path LIKE ? ORDER BY path',('%'+q+'%',)).fetchall(); hashes={r[0] for r in c.execute("SELECT sha FROM media WHERE sha!='' GROUP BY sha HAVING count(*)>1")}; episodes={tuple(r) for r in c.execute("SELECT lower(show),season,episode FROM media WHERE show!='' AND season IS NOT NULL AND episode IS NOT NULL GROUP BY lower(show),season,episode HAVING count(*)>1")}; logs=c.execute('SELECT * FROM log ORDER BY rowid DESC LIMIT 15').fetchall()
+ with db() as c: health_map={r['path']:r['result'] for r in c.execute('SELECT path,result FROM health')}
+ items=[]; counts={'Files':len(rows),'Exact duplicate files':0,'Episode candidates':0,'English default fixes':0,'No embedded English subs':0,'Unparsed episodes':0,'Failed integrity':0,'Untested integrity':0,'Naming issues':0,'Nonstandard folders':0}
+ folder_plans=norm.proposals(ROOT,rows,categories()); folder_sources={pathlib.Path(x['src']) for x in folder_plans}
  for r in rows:
+  naming=norm.filename_issue(r)
+  folder_issue=any(x in folder_sources for x in pathlib.Path(r['path']).parents)
   a,s,en,sub=flags(r); d=r['sha'] in hashes; e=(r['show'].lower(),r['season'],r['episode']) in episodes; fix=bool(en and not en[0].get('disposition',{}).get('default')); missing=not sub; unknown=r['episode'] is None or r['season'] is None
-  for k,v in zip(list(counts)[1:],[d,e,fix,missing,unknown]):counts[k]+=int(v)
-  if mode=='duplicates' and not(d or e) or mode=='audio' and not fix or mode=='subs' and not missing or mode=='unknown' and not unknown:continue
+  for k,v in zip(list(counts)[1:],[d,e,fix,missing,unknown,health_map.get(r['path'])=='Failed',r['path'] not in health_map,naming,folder_issue]):counts[k]+=int(v)
+  if mode=='naming' and not naming or mode=='folders' and not folder_issue or mode=='exact' and not d or mode=='candidates' and not e or mode=='duplicates' and not(d or e) or mode=='audio' and not fix or mode=='subs' and not missing or mode=='unknown' and not unknown or mode=='failed' and health_map.get(r['path'])!='Failed' or mode=='untested' and r['path'] in health_map:continue
   items.append((r,d,e,fix,missing))
+ counts['Nonstandard folders']=len(folder_plans)
  cats=categories(); groups=group_library(items,cats)
  detail=request.path=='/show'; screen=request.path.strip('/') or 'dashboard'
  if detail:
@@ -264,27 +380,28 @@ def index():
  if view not in ('category','series','issues'):view='category'
  if 'view' in request.args:
   with db() as c:c.execute("INSERT OR REPLACE INTO settings VALUES('library_view',?)",(view,))
- if not detail and view=='issues':groups=group_library([x for x in items if any(x[1:]) or x[0]['error'] or x[0]['season'] is None or x[0]['episode'] is None],cats)
- if not detail and view=='series':
+ if not detail and view=='issues' and mode=='all':groups=group_library([x for x in items if any(x[1:]) or x[0]['error'] or x[0]['season'] is None or x[0]['episode'] is None],cats)
+ if not detail and view=='series' and mode=='all':
   # Keep category identity even when titles match across folders.
   groups={'All series':{name+' ['+cat+']':seasons for cat,shows in groups.items() for name,seasons in shows.items()}}
- with db() as c: jobs=c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 20').fetchall()
+ with db() as c:
+  jobs=c.execute('SELECT * FROM jobs ORDER BY id DESC LIMIT 20').fetchall()
+  queued=[dict(r,operation=json.loads(r['plan'])['operation']) for r in c.execute('SELECT * FROM work_queue ORDER BY id DESC LIMIT 100')]
  with db() as c:
   metas={r['show']:json.loads(r['payload']) for r in c.execute('SELECT * FROM metadata')}
   health={r['path']:dict(r) for r in c.execute('SELECT * FROM health')}
- return render_template_string(TEMPLATE,screen=screen,detail=detail,show_url=lambda cat,name:'/show?'+urllib.parse.urlencode({'category':cat,'show':name}),root=str(ROOT),metas=metas,health=health,flags=flags,groups=groups,view=view,category_paths={cat:str(ROOT/pathlib.Path(next(iter(next(iter(shows.values())).values()))[0][0]['path']).relative_to(ROOT).parts[0]) for cat,shows in groups.items() if shows},category_of=lambda p:category_of(p,cats),jobs=jobs,has_english=lambda r:int(bool(flags(r)[2])),items=items,counts=counts,status=STATUS['state'],cats=cats,token=SECRET,q=q,mode=mode,page=page,total=len(items),logs=logs,access=access_mode(),mount_rw=writable())
-TEMPLATE='''<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>ScoutAnime</title><link rel="icon" href="/assets/icon.png"><style>details{margin:8px 0;padding:10px;border:1px solid #503477;border-radius:6px}summary{cursor:pointer;padding:6px}body{font:15px system-ui;background:#080c18;color:#e5e7eb;margin:30px}a{color:#41e8ef}button,input,select{padding:8px;border-radius:5px;border:1px solid #7353a1;background:#11182b;color:white}button{cursor:pointer}section,article{background:#11182b;padding:16px;border-radius:8px;margin:12px 0} .stats{display:flex;flex-wrap:wrap;gap:12px}.stats div{background:#18213a;padding:14px;border-radius:6px}small{color:#a5b4fc}form{display:inline-block;margin:5px}h1{color:#41e8ef}p{overflow-wrap:anywhere}</style><h1 style="display:flex;align-items:center;gap:12px;border-bottom:2px solid #8548d9;padding-bottom:12px"><img src="/assets/icon.png" width="60" height="60" alt="">ScoutAnime <small>v0.4.2</small></h1><nav style="display:flex;gap:18px;flex-wrap:wrap"><a href="/">Dashboard</a><a href="/library">Library</a><a href="/scanner">Scanner</a><a href="/jobs">Jobs &amp; audit</a><a href="/settings">Settings</a></nav><section><strong>Library access: {{access|default('ro')|upper}}</strong> · Mount {{'writable' if mount_rw else 'read-only or unavailable'}}<form method=post action=/access><input type=hidden name=token value="{{token}}"><button name=mode value=ro>Enable RO</button></form><form method=post action=/access onsubmit="return confirm('Enable media modifications? Back up your files first.')"><input type=hidden name=token value="{{token}}"><input type=hidden name=confirm value=yes><button name=mode value=rw {% if not mount_rw %}disabled{% endif %}>Enable RW</button></form></section><section><h2 id="state">{{status}}</h2><progress id="bar" style="width:100%"></progress><p id="telemetry"></p><p id="current"></p><form method=post action=/control><input type=hidden name=token value="{{token}}"><button name=op value=pause>Pause</button> <button name=op value=resume>Resume</button> <button name=op value=cancel>Cancel</button></form><a href="" onclick="location.reload();return false">Refresh this page</a></section><script>async function poll(){try{const r=await fetch('/status',{cache:'no-store'});if(!r.ok)return;const s=await r.json();document.querySelector('#state').textContent=s.state+(s.paused?' (paused)':'');const b=document.querySelector('#bar');if(s.phase==='discovery'){b.removeAttribute('value')}else{b.max=s.total||1;b.value=s.done||0}let elapsed=s.started?Math.max(0,((s.ended||Date.now()/1000)-s.started)):0;let speed=elapsed?(s.done||0)/elapsed:0;let eta=speed&&s.phase!=='idle'?Math.round((s.total-s.done)/speed):null;document.querySelector('#telemetry').textContent=`${s.total?Math.round(100*s.done/s.total):0}% · ${s.done||0} / ${s.total||0} files · ${s.skipped||0} unchanged · ${s.errors||0} errors · ${Math.round(elapsed)}s elapsed · ${speed.toFixed(1)} files/s`+(eta===null?'':` · ETA ${eta}s`);document.querySelector('#current').textContent=(s.phase||'')+' '+(s.current||'')}catch(e){document.querySelector('#state').textContent='Connection lost; retrying'}}poll();setInterval(poll,1000)</script><div {% if screen is defined and screen not in ("scanner","dashboard") %}hidden{% endif %}><form method=post action=/action><input type=hidden name=token value="{{token}}"><button name=op value=scan>Full library scan</button></form><section><h2>Targeted scan / integrity</h2><div id="browser"></div><form method=post action=/action><input type=hidden name=token value="{{token}}"><input name=target id=target value="{{root|default('/anime')}}" size=45><label><input type=checkbox name=force value=yes> Force rescan</label><button name=op value=scan>Scan selected target</button></form><form method=post action=/integrity><input type=hidden name=token value="{{token}}"><input name=target id=integritytarget value="{{root|default('/anime')}}" size=45><select name=level><option>quick</option><option>standard</option><option>deep</option></select><select name=backend><option>cpu</option><option>amd</option><option>intel</option><option>nvidia</option></select><input name=device value="/dev/dri/renderD128"><button>Verify selected files</button></form><script>async function browse(path){const res=await fetch('/browse?path='+encodeURIComponent(path));const d=await res.json();const box=document.getElementById('browser');box.replaceChildren();if(!res.ok){box.textContent=d.error;return}selectPath(d.path);function add(label,fn){let b=document.createElement('button');b.type='button';b.textContent=label;b.onclick=fn;box.append(b)}if(d.parent)add('↑ Parent',()=>browse(d.parent));for(const e of d.entries)add((e.directory?'📁 ':'▶ ')+e.name,()=>e.directory?browse(e.path):selectPath(e.path))}function selectPath(p){document.getElementById('target').value=p;document.getElementById('integritytarget').value=p}browse(document.getElementById('target').value);function previewMove(btn){let f=btn.form;if(!f.reportValidity())return;let t=f.elements.title.value,s=String(f.elements.season.value).padStart(2,'0'),e=String(f.elements.episode.value).padStart(2,'0'),ext=f.elements.path.value.split('.').pop();f.querySelector('output').textContent=' → '+f.elements.category.value+'/'+t+'/Season '+s+'/'+t+' - S'+s+'E'+e+'.'+ext;}async function lookupShow(btn,name){let box=btn.parentElement.querySelector('select');box.replaceChildren();try{let r=await fetch('/lookup?q='+encodeURIComponent(name));let d=await r.json();if(!r.ok)throw Error(d.error);for(let x of d.results){let o=document.createElement('option');o.value=x.id;o.textContent=(x.english||x.title)+' — '+(x.year||'?')+' — '+(x.rating||'Unknown');box.append(o)}if(!box.options.length)throw Error('No matches');}catch(e){notify(e.message)}}</script></section></div><section class=stats {% if screen is defined and screen not in ("dashboard","library") %}hidden{% endif %}>{% for k,v in counts.items() %}<div>{{k}}<h2>{{v}}</h2></div>{% endfor %}</section><div {% if screen is defined and screen not in ("library","dashboard","settings") %}hidden{% endif %}><form><input name=q value="{{q}}" placeholder="Search path"><select name=mode>{% for m in ['all','duplicates','audio','subs','unknown'] %}<option {% if m==mode %}selected{% endif %}>{{m}}</option>{% endfor %}</select><button>Filter</button></form><p>{{groups.values()|map('length')|sum}} shows · {{total}} matching files</p><section><form method=get><input type=hidden name=q value="{{q}}"><input type=hidden name=mode value="{{mode}}"><select name=view><option value=category {% if view=='category' %}selected{% endif %}>Category view</option><option value=series {% if view=='series' %}selected{% endif %}>Series view</option><option value=issues {% if view=='issues' %}selected{% endif %}>Issues view</option></select><button>Change view</button></form><details><summary>Configure categories</summary><form method=post action=/categories><input type=hidden name=token value="{{token}}"><input name=categories size=70 value="{{cats|join(', ')}}"><button>Save categories</button></form><small>Comma-separated top-level folder names. No files are moved.</small></details></section></div><script>function selectCandidates(f,checked){for(const x of f.querySelectorAll('input[name=paths]'))if(!x.closest('[hidden]'))x.checked=checked}function toggleAssigned(f,show){for(const x of f.querySelectorAll('[data-assigned]')){x.hidden=!show;if(!show)x.querySelector('input').checked=false}}document.addEventListener('click',e=>{let x=e.target;if(x.name!=='paths')return;let f=x.form, a=[...f.querySelectorAll('input[name=paths]')].filter(y=>!y.closest('[hidden]'));if(e.shiftKey&&f.lastBox&&a.includes(f.lastBox)){let i=a.indexOf(x),j=a.indexOf(f.lastBox);for(let k=Math.min(i,j);k<=Math.max(i,j);k++)a[k].checked=x.checked}f.lastBox=x});</script>{% if screen is not defined or screen in ("library","show","dashboard") %}{% for cat,shows in groups.items() %}<details class=category {% if detail %}open{% endif %}><summary><strong style="color:#41e8ef">{{cat}}</strong> · {{shows|length}} shows{% set cs=namespace(n=0) %}{% for ss in shows.values() %}{% for ee in ss.values() %}{% set cs.n=cs.n+ee|length %}{% endfor %}{% endfor %} · {{cs.n}} files</summary>{% if not detail and cat!='All series' and cat!='Unclassified' %}<form method=post action=/action><input type=hidden name=token value="{{token}}"><input type=hidden name=target value="{{category_paths.get(cat,root)}}"><button name=op value=scan>Scan category</button></form>{% endif %}{% for display_name,seasons in shows|dictsort %}{% set name=(seasons.values()|first|first)[0].show %}{% set current_category=category_of((seasons.values()|first|first)[0].path) %}{% set ns=namespace(files=0,issues=0,dubs=0,subs=0,dupes=0) %}{% for season,entries in seasons.items() %}{% set ns.files=ns.files+entries|length %}{% for r,d,e,fix,missing in entries %}{% set ns.dubs=ns.dubs+has_english(r) %}{% set ns.subs=ns.subs+(not missing)|int %}{% set ns.dupes=ns.dupes+(d or e)|int %}{% if d or e or fix or missing or r.error %}{% set ns.issues=ns.issues+1 %}{% endif %}{% endfor %}{% endfor %}<details {% if detail %}open{% endif %}><summary><strong>{% if detail is defined %}<a href="{{show_url(current_category,name)}}">{{display_name}}</a>{% else %}{{display_name}}{% endif %}</strong> · {{seasons|length}} season groups · {{ns.files}} files · {{ns.issues}} flagged · EN audio {{ns.dubs}}/{{ns.files}} · {{(metas|default({})).get(name,{}).get("rating","Rating unknown")}}</summary>{% if detail is not defined or detail %}<p><small>English audio {{ns.dubs}}/{{ns.files}} · English subtitles {{ns.subs}}/{{ns.files}} · duplicate candidates {{ns.dupes}}</small></p>{% set m=(metas|default({})).get(name) %}{% if m %}<p><strong>{{m.title}} · {{m.rating}}</strong> · Suggested category: {{m.category|default('Unclassified')}} · {{m.genres|join(', ')}}</p><p>{{m.reasons|join('; ') or 'No specific content reasons reported'}} · Other advisory categories unknown (including drugs unless manually verified).</p>{% else %}<p>Rating unknown — match metadata below.</p>{% endif %}<form method=post action=/metadata><input type=hidden name=token value="{{token}}"><input type=hidden name=show value="{{name}}"><button type=button data-show="{{name}}" onclick="lookupShow(this,this.dataset.show)">Search metadata</button><select name=id required></select><button>Save match</button></form><details><summary>Assign season / episode numbers</summary><form method=post action=/assign><input type=hidden name=token value="{{token}}"><input type=hidden name=show value="{{name}}">Season <input name=season type=number min=0 required> <small>0 = Specials</small> Starting episode <input name=episode type=number min=1 value=1 required><div><label><input type=checkbox onchange="toggleAssigned(this.form,this.checked)"> Include already assigned episodes</label><button type=button onclick="selectCandidates(this.form,true)">Select visible</button><button type=button onclick="selectCandidates(this.form,false)">Clear selection</button></div>{% for sn,files in seasons.items() %}{% for rr,dd,ee,ff,mm in files %}<div {% if rr.season is not none and rr.episode is not none %}data-assigned hidden{% endif %}><label><input type=checkbox name=paths value="{{rr.path}}">{% if rr.season is not none and rr.episode is not none %}S{{'%02d'|format(rr.season)}}E{{'%02d'|format(rr.episode)}} · {% endif %}{{rr.path}}</label></div>{% endfor %}{% endfor %}<button>Save assignments in displayed order</button></form></details>{% if detail %}
-<section><h2>Bulk operations</h2><form method=post action=/bulk/preview id=bulk-form><input type=hidden name=token value="{{token}}"><input type=hidden name=show value="{{name}}"><input type=hidden name=category value="{{current_category}}"><label>Scope <select name=scope><option value=show>Entire show</option>{% for sn in seasons %}<option value="season:{{sn if sn is not none else 'unassigned'}}">{{'Unassigned' if sn is none else 'Season %02d'|format(sn)}}</option>{% endfor %}<option value=selected>Checked episodes</option></select></label><label>Operation <select name=operation><option value=scan>Rescan</option><option value=integrity>Integrity verification</option><option value=audio>English audio / subtitle defaults</option><option value=move>Normalize folders and filenames</option></select></label><label>Destination category <select name=destination>{% for c in cats %}<option {% if c==current_category %}selected{% endif %}>{{c}}</option>{% endfor %}</select></label><label>Title <input name=title value="{{name}}"></label><label>Verification <select name=level><option>quick</option><option>standard</option><option>deep</option></select></label><label>Backend <select name=backend><option>cpu</option><option>amd</option><option>intel</option><option>nvidia</option></select></label><button>Preview operation</button></form><small>Use checkboxes below to select individual files. Media modifications require RW mode.</small></section>
-{% endif %}{% for season,entries in seasons.items() %}<details><summary>{{'Unassigned' if season is none else 'Season %02d — Specials'|format(season) if season==0 else 'Season %02d'|format(season)}} · {{entries|length}} files{% set sc=namespace(en=0) %}{% for rr,dd,ee,ff,mm in entries %}{% set sc.en=sc.en+has_english(rr) %}{% endfor %} · EN audio {{sc.en}}/{{entries|length}}</summary>{% for r,d,e,fix,missing in entries %}<article>{% if detail %}<label><input form=bulk-form type=checkbox name=paths value="{{r.path}}"> Select episode</label> {% endif %}<strong>{{"S%02dE%02d"|format(r.season,r.episode) if r.season is not none and r.episode is not none else "Unassigned"}}</strong><p>{{r.path}}</p><small>{{'Exact duplicate · ' if d else ''}}{{'Episode duplicate candidate · ' if e else ''}}{{'English default fix · ' if fix else ''}}{{'No embedded English subs · ' if missing else ''}}{{r.error}}</small><p>English audio: {{'Yes' if has_english(r) else 'No suitable tagged track'}} · English subtitles: {{'Yes' if not missing else 'No suitable embedded track'}}</p>{% if flags is defined %}{% set aa,ss,en,su=flags(r) %}<p>{% for t in aa %}Audio {{loop.index}}: {{t.get('tags',{}).get('language','unknown')}} / {{t.get('codec_name','?')}} {{'(default)' if t.get('disposition',{}).get('default') else ''}} · {% endfor %}</p>{% endif %}{% set h=(health|default({})).get(r.path) %}<p>Integrity: {{h.result if h and h.size==r.size and h.mtime==r.mtime else 'Untested or changed'}} {% if h and h.size==r.size and h.mtime==r.mtime %}— {{h.detail}}{% endif %}</p><form method=post action=/action><input type=hidden name=token value="{{token}}"><input type=hidden name=target value="{{r.path}}"><button name=op value=scan>Rescan episode</button></form><form method=post action=/action><input type=hidden name=token value="{{token}}"><input type=hidden name=path value="{{r.path}}"><button name=op value=audio {% if access != 'rw' or not mount_rw %}disabled{% endif %}>Apply English track defaults</button></form><form method=post action=/action onsubmit="return confirm('Move this episode to the selected destination?')"><input type=hidden name=token value="{{token}}"><input type=hidden name=path value="{{r.path}}"><select name=category>{% for c in cats %}<option {% if c==current_category %}selected{% endif %}>{{c}}</option>{% endfor %}</select><input name=title value="{{m.title if m else r.show}}{{' (' ~ m.year ~ ')' if m and m.year else ''}}" required placeholder="Show (year)"><input name=season type=number min=0 value="{{r.season if r.season is not none else ''}}" required placeholder=Season><input name=episode type=number min=1 value="{{r.episode if r.episode is not none else ''}}" required placeholder=Episode><button type=button onclick="previewMove(this)">Preview name</button><output></output><button name=op value=move {% if access != 'rw' or not mount_rw %}disabled{% endif %}>Approve move</button></form></article>{% endfor %}</details>{% endfor %}{% endif %}</details>{% endfor %}</details>{% endfor %}{% endif %}<section {% if screen is defined and screen not in ("jobs","dashboard") %}hidden{% endif %}><h2>Scan history</h2>{% for j in jobs %}<p>#{{j.id}} · {{j.state}} · {{j.done}} / {{j.total}} files · {{j.errors}} errors</p>{% else %}<p>No scans yet.</p>{% endfor %}</section><section {% if screen is defined and screen not in ("jobs","dashboard") %}hidden{% endif %}><h2>Recent actions</h2>{% for l in logs %}<p>{{l.ts}} {{l.action}} {{l.detail[:300]}}</p>{% endfor %}</section><dialog id="notice" style="background:#11182b;color:#e5e7eb;border:1px solid #c084fc;border-radius:10px;max-width:min(850px,90vw);max-height:85vh"><h2 id="notice-title" style="color:#41e8ef">ScoutAnime</h2><pre id="notice-body" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre><button id="notice-apply" hidden>Apply approved operation</button><button type=button onclick="document.getElementById('notice').close()">Dismiss</button></dialog><style>[hidden]{display:none!important}dialog::backdrop{background:#000a}nav{margin:16px 0}button:hover{border-color:#41e8ef}</style><script>
-function notify(message,title='ScoutAnime'){let d=document.getElementById('notice');document.getElementById('notice-title').textContent=title;document.getElementById('notice-body').textContent=message;document.getElementById('notice-apply').hidden=true;if(!d.open)d.showModal()}
-function refreshHere(message){sessionStorage.setItem('scout-return',JSON.stringify({url:location.href,scroll:scrollY,opened:[...document.querySelectorAll('details')].map(x=>x.open),message}));location.reload()}
-try{let v=JSON.parse(sessionStorage.getItem('scout-return')||'null');if(v&&v.url===location.href){sessionStorage.removeItem('scout-return');document.querySelectorAll('details').forEach((x,i)=>x.open=!!v.opened[i]);scrollTo(0,v.scroll);notify(v.message,'Operation accepted')}}catch(e){}
-document.addEventListener('submit',async e=>{let f=e.target;if(f.method.toLowerCase()!=='post'||e.defaultPrevented)return;e.preventDefault();let b=e.submitter;if(b)b.disabled=true;try{let data=new FormData(f);if(b&&b.name)data.append(b.name,b.value);let r=await fetch(f.action,{method:'POST',body:data});if(!r.ok){notify((await r.text()).slice(0,2000),'Operation unavailable');return}if(f.id==='bulk-form'){let j=await r.json();notify(j.lines.join('\\n'),'Review proposed changes');let a=document.getElementById('notice-apply');a.hidden=!j.plan||!j.can_apply;a.onclick=async()=>{a.disabled=true;try{let d=new FormData();d.set('token',f.elements.token.value);d.set('plan',j.plan);let result=await fetch('/bulk/apply',{method:'POST',body:d});if(!result.ok){notify(await result.text(),'Operation unavailable');return}refreshHere('Job started. Follow progress above or in Jobs.')}catch(err){notify(err.message,'Connection error')}finally{a.disabled=false}};return}refreshHere('Request accepted. Check job status for background operations.')}catch(err){notify(err.message,'Connection error')}finally{if(b)b.disabled=false}});
-</script>'''
+ return render_template_string(TEMPLATE,admin_user=setting("admin_user","admin"),backups=sorted((DATA/"backups").glob("scout-*.db"),reverse=True),screen=screen,queued=queued,issue_rows=items[page*100:(page+1)*100],detail=detail,show_url=lambda cat,name:'/show?'+urllib.parse.urlencode({'category':cat,'show':name}),root=str(ROOT),metas=metas,health=health,flags=flags,groups=groups,view=view,category_paths={cat:str(ROOT/pathlib.Path(next(iter(next(iter(shows.values())).values()))[0][0]['path']).relative_to(ROOT).parts[0]) for cat,shows in groups.items() if shows},category_of=lambda p:category_of(p,cats),jobs=jobs,has_english=lambda r:int(bool(flags(r)[2])),items=items,counts=counts,status=STATUS['state'],cats=cats,token=SECRET,q=q,mode=mode,page=page,total=len(items),logs=logs,access=access_mode(),mount_rw=writable())
+TEMPLATE=(pathlib.Path(__file__).parent/'web'/'main.html').read_text(encoding='utf-8')
 def scheduler():
- interval=int(os.getenv('SCAN_INTERVAL_HOURS','0'))
- if interval>0:
-  while True:scan();time.sleep(interval*3600)
+ interval=int(os.getenv('SCAN_INTERVAL_HOURS','0'));next_scan=time.time()+max(interval,0)*3600;next_backup=max((p.stat().st_mtime+86400 for p in (DATA/'backups').glob('scout-*.db')),default=0)
+ while True:
+  now=time.time()
+  if setting('admin_hash') and now>=next_backup and LOCK.acquire(False):
+   try:cfg.backup(DB,DATA/'backups');next_backup=now+86400
+   except Exception as e:print('Database backup failed: '+str(e),flush=True);next_backup=now+3600
+   finally:LOCK.release()
+  if setting('admin_hash') and interval>0 and now>=next_scan and not LOCK.locked():scan();next_scan=time.time()+interval*3600
+  time.sleep(30)
 
 @app.get('/assets/<path:name>')
 def asset(name):
@@ -369,7 +486,7 @@ def integrity_job(target,level,backend,device,selected=None):
    STATUS['done']+=1
   STATUS['state']='Cancelled' if CANCEL.is_set() else 'Integrity check complete'
  except Exception as e:STATUS['state']='Integrity check failed: '+str(e)
- finally:STATUS.update(phase='idle',ended=time.time(),current='');LOCK.release()
+ finally:STATUS.update(phase='idle',ended=time.time(),current='');release_job()
 @app.post('/integrity')
 def integrity():
  try:target=safe(request.form.get('target') or ROOT)
@@ -379,8 +496,33 @@ def integrity():
  if not LOCK.acquire(False):return 'Job active',409
  STATUS.update(state='Starting integrity check',phase='verify');threading.Thread(target=integrity_job,args=(target,level,backend,device),daemon=True).start();return redirect('/')
 
+@app.post('/scan/start')
+def start_scan():
+ f=request.form
+ try:
+  target=safe(ROOT if f.get('scope')=='full' else f.get('target') or ROOT)
+  if not target.exists():raise ValueError('Target missing')
+  op=f.get('operation','scan');level=f.get('level','quick');backend=f.get('backend','cpu');device=f.get('device','/dev/dri/renderD128')
+  if backend=='auto':backend='intel' if pathlib.Path(device).exists() else 'cpu'
+  if op not in ('scan','integrity','both') or level not in ('quick','standard','deep') or backend not in ('cpu','amd','intel','nvidia') or not re.fullmatch(r'/dev/dri/renderD\d+',device):raise ValueError('Invalid scan options')
+ except (ValueError,OSError) as e:return str(e),400
+ if not LOCK.acquire(False):return 'Scan or operation in progress',409
+ STATUS.update(state='Starting '+op,phase='starting',done=0,total=0,errors=0)
+ if op=='integrity':fn,args=integrity_job,(target,level,backend,device)
+ else:fn,args=scan,(True,target,f.get('force')=='yes',None,(level,backend,device) if op=='both' else None)
+ try:threading.Thread(target=fn,args=args,daemon=True).start()
+ except Exception:LOCK.release();STATUS.update(phase='idle');raise
+ return redirect('/scanner')
+
 # Bulk previews are signed and expire; apply revalidates the exact reviewed files.
 def bulk_rows(form):
+ if form.get('scope')=='issue-selection':
+  if form.get('operation') not in ('scan','integrity','audio','rename'):raise ValueError('Unsupported issue operation')
+  paths=set(form.getlist('paths'))
+  if not paths or len(paths)>1000:raise ValueError('Select 1–1000 files')
+  with db() as c:rows=[r for r in c.execute('SELECT * FROM media ORDER BY path') if r['path'] in paths]
+  if len(rows)!=len(paths):raise ValueError('Selection changed; refresh issues')
+  return rows
  cat=form.get('category'); show=form.get('show'); scope=form.get('scope','show')
  if cat not in categories() or show is None:raise ValueError('Invalid show scope')
  with db() as c:rows=[r for r in c.execute('SELECT * FROM media WHERE show=? ORDER BY path',(show,)) if category_of(r['path'])==cat]
@@ -396,9 +538,20 @@ def bulk_rows(form):
 def bulk_destination(r,title,cat):
  if cat not in categories() or not title or title.startswith(('.','_')) or any(x in title for x in ('/','\\','\x00')):raise ValueError('Invalid destination')
  if r['season'] is None or r['episode'] is None or not 0<=r['season']<=999 or not 1<=r['episode']<=9999:raise ValueError('Assign season and episode first')
- p=fresh(r); dest=safe(ROOT/cat/title/f"Season {r['season']:02}"/f"{title} - S{r['season']:02}E{r['episode']:02}{p.suffix.lower()}")
+ p=fresh(r); dest=safe(ROOT/cat/title/norm.season_name(r['season'])/f"{title} - S{r['season']:02}E{r['episode']:02}{p.suffix.lower()}")
  if dest==p:return dest
  if dest.exists():raise ValueError('Destination already exists')
+ with db() as c:
+  if c.execute('SELECT 1 FROM media WHERE path=?',(str(dest),)).fetchone():raise ValueError('Destination already indexed; rescan first')
+ if any(x.is_file() and x!=p and x.name.startswith(p.stem+'.') for x in p.parent.iterdir()):raise ValueError('Possible sidecar files; move manually')
+ return dest
+
+def rename_destination(r):
+ p=fresh(r)
+ if r['season'] is None or r['episode'] is None or not 0<=r['season']<=999 or not 1<=r['episode']<=9999 or not r['show'] or any(x in r['show'] for x in ('/',chr(92),chr(0))) or r['show'].startswith(('.', '_')):raise ValueError('Assign a valid show, season and episode first')
+ dest=safe(p.parent/f"{r['show']} - S{r['season']:02d}E{r['episode']:02d}{p.suffix.lower()}")
+ if dest==p:return dest
+ if os.path.lexists(dest):raise ValueError('Destination already exists')
  with db() as c:
   if c.execute('SELECT 1 FROM media WHERE path=?',(str(dest),)).fetchone():raise ValueError('Destination already indexed; rescan first')
  if any(x.is_file() and x!=p and x.name.startswith(p.stem+'.') for x in p.parent.iterdir()):raise ValueError('Possible sidecar files; move manually')
@@ -414,15 +567,15 @@ def audio_command(r,p):
  return cmd
 
 def build_plan(rows,operation,cat,title,level,backend):
- if operation not in ('scan','integrity','audio','move') or level not in ('quick','standard','deep') or backend not in ('cpu','amd','intel','nvidia'):raise ValueError('Invalid operation settings')
+ if operation not in ('scan','integrity','audio','move','rename') or level not in ('quick','standard','deep') or backend not in ('cpu','amd','intel','nvidia'):raise ValueError('Invalid operation settings')
  actions=[];lines=[];destinations=set();blocked=0
  for r in rows:
   try:
    p=fresh(r) if operation!='scan' else safe(r['path'])
    if not p.is_file():raise ValueError('File missing')
    entry={'path':str(p),'size':r['size'],'mtime':r['mtime'],'season':r['season'],'episode':r['episode'],'show':r['show']}
-   if operation=='move':
-    dest=bulk_destination(r,title,cat)
+   if operation in ('move','rename'):
+    dest=rename_destination(r) if operation=='rename' else bulk_destination(r,title,cat)
     if dest==p:lines.append('SKIP (already named): '+str(p));continue
     if str(dest) in destinations:raise ValueError('Conflicting destination within selection')
     destinations.add(str(dest));entry['dest']=str(dest);lines.append(str(p)+' → '+str(dest))
@@ -449,8 +602,8 @@ def read_plan(token):
 def bulk_preview():
  try:
   f=request.form;plan,lines,blocked=build_plan(bulk_rows(f),f.get('operation'),f.get('destination'),f.get('title','').strip(),f.get('level','quick'),f.get('backend','cpu'))
-  rw=plan['operation'] in ('audio','move');can=bool(plan['actions']) and not blocked and (not rw or access_mode()=='rw' and writable())
-  return {'lines':[f"{len(plan['actions'])} actions · {blocked} blocked" ]+(['Enable RW mode before applying media changes.'] if rw and not can and not blocked else [])+lines,'plan':sign_plan(plan) if can else None,'can_apply':can}
+  rw=plan['operation'] in ('audio','move','rename');can=bool(plan['actions']) and not blocked and (not rw or access_mode()=='rw' and writable())
+  return {'lines':[f"{len(plan['actions'])} actions · {blocked} blocked" ]+(['Disable Safe Mode before applying media changes.'] if rw and not can and not blocked else [])+lines,'plan':sign_plan(plan) if can else None,'can_apply':can}
  except Exception as e:return str(e),400
 
 def validate_plan(plan):
@@ -475,14 +628,14 @@ def apply_one(r,plan):
   # A changed file must be rehashed before it can participate in exact duplicate detection.
   with db() as c:c.execute("UPDATE media SET size=?,mtime=?,sha='',tracks=? WHERE path=?",(st.st_size,st.st_mtime_ns,json.dumps(tracks),str(p)))
   audit('audio',str(p));return
- dest=bulk_destination(r,plan['title'],plan['category']);require_rw(p.parent)
+ dest=rename_destination(r) if plan['operation']=='rename' else bulk_destination(r,plan['title'],plan['category']);require_rw(p.parent)
  if dest==p:return
  dest.parent.mkdir(parents=True,exist_ok=True);require_rw(dest.parent)
  audit('move-before',json.dumps([str(p),str(dest)]));os.link(p,dest)
  try:
   # Keep original until the database transaction commits; never overwrite another file.
   with db() as c:
-   c.execute('UPDATE media SET path=?,show=? WHERE path=?',(str(dest),plan['title'],str(p)))
+   c.execute('UPDATE media SET path=?,show=? WHERE path=?',(str(dest),r['show'] if plan['operation']=='rename' else plan['title'],str(p)))
    c.execute('DELETE FROM assignments WHERE path=?',(str(p),));c.execute('INSERT OR REPLACE INTO assignments VALUES(?,?,?)',(str(dest),r['season'],r['episode']))
    c.execute('UPDATE OR REPLACE health SET path=? WHERE path=?',(str(dest),str(p)))
  except Exception:
@@ -510,20 +663,171 @@ def bulk_worker(plan):
   try:
    if jid is not None:
     with db() as c:c.execute('UPDATE jobs SET ended=?,state=?,done=?,total=?,errors=? WHERE id=?',(STATUS['ended'],STATUS['state'],STATUS['done'],STATUS['total'],STATUS['errors'],jid))
-  finally:LOCK.release()
+  finally:release_job()
+
+def release_job():
+ try:
+  jid=getattr(QUEUE_CONTEXT,'job_id',None)
+  if jid is not None:
+   state=str(STATUS.get('state','Unknown'))
+   result='cancelled' if state=='Cancelled' else 'failed' if 'failed' in state.lower() or STATUS.get('errors') else 'completed'
+   with db() as c:c.execute('UPDATE work_queue SET state=?,detail=? WHERE id=?',(result,state+f" · {STATUS.get('done',0)}/{STATUS.get('total',0)} files · {STATUS.get('errors',0)} errors",jid))
+ finally:LOCK.release()
 
 @app.post('/bulk/apply')
 def bulk_apply():
- if not LOCK.acquire(False):return 'Scan or operation in progress',409
  try:
-  plan=read_plan(request.form.get('plan',''));validate_plan(plan)
-  op=plan['operation'];paths=[x['path'] for x in plan['actions']]
-  if op in ('audio','move'):require_rw(ROOT)
-  target,args=(scan,(True,ROOT,True,paths)) if op=='scan' else (integrity_job,(ROOT,plan['level'],plan['backend'],'/dev/dri/renderD128',set(paths))) if op=='integrity' else (bulk_worker,(plan,))
+  plan=read_plan(request.form.get('plan',''))
+  # Validate now and again at dispatch. A plan that becomes stale never executes.
+  validate_plan(plan)
+  if plan['operation'] in ('audio','move','rename'):require_rw(ROOT)
+  with db() as c:
+   c.execute('BEGIN IMMEDIATE')
+   if not hmac.compare_digest(request.form.get('token',''),cfg.get_setting(c,'csrf','')):raise ValueError('Session changed; create a new preview')
+   if plan['operation'] in ('audio','move','rename') and cfg.get_setting(c,'access')!='rw':raise ValueError('Safe Mode is enabled')
+   if c.execute("SELECT count(*) FROM work_queue WHERE state='queued'").fetchone()[0]>=100:raise ValueError('Queue is full')
+   jid=c.execute("INSERT INTO work_queue(plan,state,created) VALUES(?,'queued',?)",(json.dumps(plan),time.time())).lastrowid
+  return {'started':True,'queued':True,'id':jid}
+ except Exception as e:return str(e),400
+
+@app.post('/queue/cancel')
+def queue_cancel():
+ with db() as c:
+  changed=c.execute("UPDATE work_queue SET state='cancelled',detail='Cancelled before dispatch' WHERE id=? AND state='queued'",(request.form.get('id'),)).rowcount
+ return redirect('/jobs') if changed else ('Job is not queued',409)
+
+def dispatch_next():
+ if not LOCK.acquire(False):return False
+ dispatched=False
+ try:
+  with db() as c:
+   job=c.execute("SELECT * FROM work_queue WHERE state='queued' ORDER BY id LIMIT 1").fetchone()
+   if job is None:return False
+   if not c.execute("UPDATE work_queue SET state='running' WHERE id=? AND state='queued'",(job['id'],)).rowcount:return False
+  try:
+   plan=json.loads(job['plan']);validate_plan(plan);op=plan['operation'];paths=[x['path'] for x in plan['actions']]
+   if op in ('audio','move','rename'):require_rw(ROOT)
+  except Exception as e:
+   with db() as c:c.execute("UPDATE work_queue SET state='failed',detail=? WHERE id=?",(str(e),job['id']))
+   return True
   STATUS.update(state='Starting '+op,phase='starting',done=0,total=len(paths),errors=0)
-  threading.Thread(target=target,args=args,daemon=True).start()
- except Exception as e:LOCK.release();STATUS.update(phase='idle');return str(e),400
- return {'started':True}
+  QUEUE_CONTEXT.job_id=job['id'];dispatched=True
+  try:
+   if op=='scan':scan(True,ROOT,True,paths)
+   elif op=='integrity':integrity_job(ROOT,plan['level'],plan['backend'],'/dev/dri/renderD128',set(paths))
+   else:bulk_worker(plan)
+  finally:QUEUE_CONTEXT.job_id=None
+  return True
+ finally:
+  if not dispatched:LOCK.release()
+
+def queue_loop():
+ while True:
+  try:
+   if setting('admin_hash'):dispatch_next()
+  except Exception as e:print('Queue dispatch error: '+str(e),flush=True)
+  time.sleep(1)
+
+
+# Folder operations use a durable intent journal and never merge or overwrite.
+with db() as c:
+ c.execute('CREATE TABLE IF NOT EXISTS folder_journal(id INTEGER PRIMARY KEY, src TEXT NOT NULL, dst TEXT NOT NULL, state TEXT NOT NULL, created REAL NOT NULL, detail TEXT NOT NULL DEFAULT "")')
+ c.execute("CREATE TABLE IF NOT EXISTS work_queue(id INTEGER PRIMARY KEY, plan TEXT NOT NULL, state TEXT NOT NULL, created REAL NOT NULL, detail TEXT NOT NULL DEFAULT '')")
+ c.execute("UPDATE work_queue SET state='interrupted',detail='Container stopped during processing; review before retrying' WHERE state='running'")
+ c.execute('CREATE INDEX IF NOT EXISTS media_show_idx ON media(show,season,episode)')
+ c.execute('CREATE INDEX IF NOT EXISTS media_sha_idx ON media(sha)')
+ c.execute('PRAGMA user_version=5')
+
+def folder_plan():
+ with db() as c:rows=c.execute('SELECT path FROM media').fetchall()
+ return norm.proposals(ROOT,rows,categories())
+
+def folder_move(src,dst,reverse=False):
+ raw_src=pathlib.Path(src);raw_dst=pathlib.Path(dst);src=safe(src);dst=safe(dst)
+ if raw_src!=src or raw_dst!=dst:raise ValueError('Symbolic link or noncanonical path; review manually')
+ require_rw(src.parent)
+ if src.parent!=dst.parent or not src.is_dir() or src.is_symlink() or os.path.lexists(dst):raise ValueError('Folder changed or destination exists')
+ with db() as c:
+  if c.execute("SELECT 1 FROM folder_journal WHERE state IN ('pending','review')").fetchone():raise ValueError('Unresolved folder operation; inspect history before continuing')
+  changes={}
+  for table in ('media','assignments','health'):
+   paths=[r[0] for r in c.execute('SELECT path FROM '+table)]
+   mapping=[(old,str(dst/pathlib.Path(old).relative_to(src))) for old in paths if pathlib.Path(old).is_relative_to(src)]
+   if any(new in paths for _,new in mapping):raise ValueError('Destination already indexed')
+   changes[table]=mapping
+  jid=c.execute("INSERT INTO folder_journal(src,dst,state,created,detail) VALUES(?,?,'pending',?,?)",(str(src),str(dst),time.time(),norm.folder_identity(src))).lastrowid
+ try:
+  norm.rename_noreplace(src,dst)
+ except Exception as e:
+  with db() as c:c.execute("UPDATE folder_journal SET state='failed',detail=? WHERE id=?",(str(e),jid))
+  raise
+ try:
+  with db() as c:
+   for table,mapping in changes.items():
+    c.executemany('UPDATE '+table+' SET path=? WHERE path=?',[(new,old) for old,new in mapping])
+   c.execute("UPDATE folder_journal SET state='done',detail=? WHERE id=?",(norm.folder_identity(dst),jid))
+ except Exception:
+  try:
+   norm.rename_noreplace(dst,src)
+   with db() as c:c.execute("UPDATE folder_journal SET state='failed',detail='Database update failed; folder restored' WHERE id=?",(jid,))
+  except Exception:
+   with db() as c:c.execute("UPDATE folder_journal SET state='review' WHERE id=?",(jid,))
+  raise
+ audit('folder-normalization',json.dumps([str(src),str(dst)]))
+ return jid
+
+CLEANUP_HTML=(pathlib.Path(__file__).parent/'web'/'cleanup.html').read_text(encoding='utf-8')
+@app.get('/cleanup')
+def cleanup():
+ with db() as c:history=c.execute('SELECT * FROM folder_journal ORDER BY id DESC LIMIT 100').fetchall()
+ return render_template_string(CLEANUP_HTML,plans=folder_plan(),history=history,access=access_mode(),mount_rw=writable(),token=SECRET)
+
+@app.post('/cleanup/apply')
+def cleanup_apply():
+ if not LOCK.acquire(False):return 'Operation in progress',409
+ try:
+  require_rw(ROOT);plans={x['src']:x for x in folder_plan()};selected=list(dict.fromkeys(request.form.getlist('paths')))
+  if not selected or any(x not in plans or plans[x]['problem'] for x in selected):raise ValueError('Invalid or conflicting selection; refresh preview')
+  for src in selected:folder_move(src,plans[src]['dst'])
+  return 'Folder normalization complete'
+ except Exception as e:return str(e),400
+ finally:LOCK.release()
+
+@app.post('/cleanup/undo')
+def cleanup_undo():
+ if not LOCK.acquire(False):return 'Operation in progress',409
+ try:
+  with db() as c:j=c.execute("SELECT * FROM folder_journal WHERE id=? AND state='done'",(request.form.get('id'),)).fetchone()
+  if not j:raise ValueError('Unknown operation')
+  if norm.folder_identity(safe(j['dst']))!=j['detail']:raise ValueError('Folder contents changed since rename; manual review required')
+  folder_move(j['dst'],j['src'],True)
+  with db() as c:c.execute("UPDATE folder_journal SET state='reversed' WHERE id=?",(j['id'],))
+  return 'Folder rename reversed'
+ except Exception as e:return str(e),400
+ finally:LOCK.release()
+
+@app.post('/cleanup/reconcile')
+def cleanup_reconcile():
+ if not LOCK.acquire(False):return 'Operation in progress',409
+ try:
+  with db() as c:
+   j=c.execute("SELECT * FROM folder_journal WHERE id=? AND state IN ('pending','review')",(request.form.get('id'),)).fetchone()
+   if not j:raise ValueError('No interrupted operation found')
+   src=safe(j['src']);dst=safe(j['dst'])
+   if str(src)!=j['src'] or str(dst)!=j['dst'] or src.parent!=dst.parent:raise ValueError('Folder paths changed; review manually')
+   if src.is_dir() and not os.path.lexists(dst) and norm.folder_identity(src)==j['detail']:
+    c.execute("UPDATE folder_journal SET state='failed',detail='Original directory intact; no rename applied' WHERE id=?",(j['id'],))
+   elif dst.is_dir() and not os.path.lexists(src) and norm.folder_identity(dst)==j['detail']:
+    for table in ('media','assignments','health'):
+     paths={r[0] for r in c.execute('SELECT path FROM '+table)}
+     mapping=[(str(dst/pathlib.Path(old).relative_to(src)),old) for old in paths if pathlib.Path(old).is_relative_to(src)]
+     if any(new in paths for new,_ in mapping):raise ValueError('Indexed destination conflict; review manually')
+     c.executemany('UPDATE '+table+' SET path=? WHERE path=?',mapping)
+    c.execute("UPDATE folder_journal SET state='done' WHERE id=?",(j['id'],))
+   else:raise ValueError('Directory contents or paths have changed; cannot reconcile safely')
+  return 'Database reconciled; no media writes performed'
+ except Exception as e:return str(e),400
+ finally:LOCK.release()
 
 if __name__=='__main__':
- threading.Thread(target=scheduler,daemon=True).start();app.run(host='0.0.0.0',port=8099,threaded=True)
+ setup_notice();threading.Thread(target=scheduler,daemon=True).start();threading.Thread(target=queue_loop,daemon=True).start();app.run(host='0.0.0.0',port=8099,threaded=True)

@@ -6,7 +6,7 @@ services:
       - '8099:8099'
     user: '99:100'
     environment:
-      SCOUT_PASSWORD: ${SCOUT_PASSWORD:?Set a password in .env}
+      SCOUT_PASSWORD: ${SCOUT_PASSWORD:-}
       SCAN_INTERVAL_HOURS: '0'
     volumes:
       - /mnt/user/media_share/anime:/anime:rw

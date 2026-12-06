@@ -8,7 +8,7 @@
 
 ScoutAnime is a self-hosted anime library management tool for Docker, Unraid and Plex users. It scans existing media libraries, identifies potential duplicates, audits audio and subtitle tracks, and helps prepare media for Plex-compatible organization.
 
-> **Development preview (v0.4.2):** ScoutAnime starts with read-only access to your media. Reviewed bulk operations are available for indexed shows, seasons and selected episodes. Automatic classification, physical audio track reordering and rollback remain pending.
+> **Development preview (v0.5.0):** ScoutAnime starts with read-only access to your media. Reviewed bulk operations are available for indexed shows, seasons and selected episodes. Automatic classification, physical audio track reordering and general file-operation rollback remain pending. Season-folder rename rollback is available.
 
 ## Features
 
@@ -50,7 +50,7 @@ services:
     user: "99:100"
     environment:
       SCOUT_USER: admin
-      SCOUT_PASSWORD: ${SCOUT_PASSWORD:?Set SCOUT_PASSWORD in .env}
+      SCOUT_PASSWORD: ${SCOUT_PASSWORD:-}
       SCAN_INTERVAL_HOURS: "0"
     volumes:
       - /path/to/anime:/anime:rw
@@ -60,20 +60,15 @@ services:
 
 Replace `/path/to/anime` with the absolute path to your anime library. The configured user (UID 99, GID 100) must be able to read your media and write to the configuration directory. Adjust the user and directory permissions if necessary.
 
-Create a `.env` file containing a strong, unique password:
-
-```dotenv
-SCOUT_PASSWORD=replace-with-a-strong-password
-```
+Administrator credentials are created in the WebUI. A legacy `SCOUT_PASSWORD` environment variable is optional for initial bootstrap only.
 
 Start the container:
 
 ```bash
-chmod 600 .env
 docker compose up -d
 ```
 
-Open `http://YOUR-SERVER-IP:8099` and sign in with `admin` and the password you configured.
+Open `http://YOUR-SERVER-IP:8099`. If no account exists, the first-run setup page appears. Retrieve the one-time setup code with `docker logs scoutanime`, enter it, create an administrator account and choose the mounted library directory.
 
 The registry image must be published and publicly accessible. If it is not available, use the source-build instructions below.
 
@@ -85,7 +80,7 @@ cd ScoutAnime
 docker build -t scoutanime:local .
 ```
 
-Use the Compose configuration above, replacing the `image` value with `scoutanime:local`. Create the configuration directory and `.env` file as described above, then start the container with `docker compose up -d`.
+Use the Compose configuration above, replacing the `image` value with `scoutanime:local`. Create the configuration directory as described above, then start the container with `docker compose up -d`.
 
 ## Installation on Unraid
 
@@ -113,11 +108,11 @@ ScoutAnime includes an Unraid Docker template. Community Applications listing ap
    | Appdata | `/mnt/user/appdata/scoutanime` | Persistent configuration and database |
    | Anime library | `/mnt/user/media_share/anime` | Change to your actual media share |
    | Administrator username | `admin` | WebUI login |
-   | Administrator password | None | Required; choose a strong password |
+   | Administrator password | None | Optional legacy bootstrap; leave blank for WebUI setup |
    | Scan interval | `0` | Hours between scans; zero disables scheduling |
 
 5. Click **Apply** to download and start the container.
-6. Open the ScoutAnime container menu and select **WebUI**, or navigate to `http://YOUR-UNRAID-IP:8099`.
+6. Open the ScoutAnime container menu and select **WebUI**, or navigate to `http://YOUR-UNRAID-IP:8099`. Open the container logs to obtain the first-run setup code if prompted.
 
 The template requires the published image to be available. If it is not available, the source-build method can be used on an Unraid host with the necessary Docker tooling. Do not run two instances on the same port or against the same database.
 
@@ -128,11 +123,11 @@ The template requires the published image to be available. If it is not availabl
 | `/anime` | — | Media library mount (read/write for GUI switching; use read-only for Docker enforcement) |
 | `/config` | — | Persistent database and application data |
 | `SCOUT_USER` | `admin` | Login username |
-| `SCOUT_PASSWORD` | Required | Login password |
+| `SCOUT_PASSWORD` | Empty | Optional legacy bootstrap password; ignored after account setup |
 | `SCAN_INTERVAL_HOURS` | `0` | Recurring scans; positive integer hours |
 | `8099/tcp` | — | Web interface |
 
-ScoutAnime uses HTTP Basic authentication. Run it on a trusted local network or behind an HTTPS reverse proxy. Do not expose it directly to the internet. A browser-based first-run setup wizard is planned but not yet implemented.
+ScoutAnime uses HTTP Basic authentication. Run it on a trusted local network or behind an HTTPS reverse proxy. Do not expose it directly to the internet. First-run setup requires a one-time code printed in the container logs. Credentials are stored as salted password hashes in the persistent database.
 
 ## Getting started
 
@@ -146,7 +141,7 @@ Subsequent scans reuse successful records for files whose size and modification 
 
 ## File modifications and safety
 
-The default installation mounts media read/write but ScoutAnime starts in application-level RO mode. Use the Library Access control in the WebUI to enable RW after backing up your media. A Docker read-only mount cannot be overridden in the WebUI. Existing installations using `:ro` must change the mount to `:rw` and recreate the container once. Application-level RO is not an OS-level security boundary.
+The default installation mounts media read/write but ScoutAnime starts with Safe Mode enabled on fresh installs. Safe Mode ON prevents writes to media files and directories; disable it only after reviewing proposed changes and backing up media. A Docker read-only mount cannot be overridden in the WebUI. Existing installations using `:ro` must change the mount to `:rw` and recreate the container once. Safe Mode is application-level protection, not an OS-level security boundary.
 
 - MKV audio and subtitle default flags can be changed without re-encoding. This does not physically reorder tracks. Language tags and track titles must be accurate; Plex playback preferences may override default flags.
 - File moves require manually confirmed show, season and episode information. Existing destinations and probable sidecar files block moves. Moves are limited to same-filesystem renames.
@@ -157,7 +152,7 @@ The default installation mounts media read/write but ScoutAnime starts in applic
 
 The library currently groups files using inferred names and simple `SxxEyy` episode patterns. Absolute episode numbering, movies, multi-episode files and confirmed Plex episode mapping require manual review. Subtitle auditing checks embedded tracks only. Large libraries may have slow initial page rendering.
 
-Planned features include automated metadata matching, configurable age classification (Kids, Family, Teen, Mature, Ecchi, Adult and Unclassified), bulk operations, physical audio track reordering without re-encoding, automatic Plex organization, duplicate quarantine, rollback and first-run setup. Age ratings are not guarantees of suitability; manually review children's libraries.
+Planned features include automated metadata matching, configurable age classification (Kids, Family, Teen, Mature, Ecchi, Adult and Unclassified), bulk operations, physical audio track reordering without re-encoding, automatic Plex organization, duplicate quarantine, rollback. Age ratings are not guarantees of suitability; manually review children's libraries.
 
 ## Updates and backup
 
@@ -205,3 +200,32 @@ The default library view groups existing top-level category folders into shows, 
 Open Library, choose a show, then select Entire show, a season (including Season 00), or checked episodes under Bulk operations. Select an operation and preview it. In RO mode the preview is available but applying media changes requires RW. Existing destinations, unknown episode numbers and possible sidecars block moves; resolve these before creating a new preview. The preview expires after 15 minutes.
 
 Bulk rescans inspect indexed files only. Use Scanner to discover newly added files in a directory. Bulk moves use hard links and therefore require compatible source/destination filesystems; cross-filesystem copying is not implemented. Stop downloaders or other media-writing services before applying changes. Back up media and the persistent `/config` directory. Jobs are serialized, and cancellation takes effect between files (or during hashing). Interrupted jobs are not automatically resumed. Audio changes set default flags only, not physical track order. No automatic rollback or deletion is included. Metadata provider connectivity remains unresolved.
+
+## v0.4.3: configuration and stability
+
+- Safe Mode replaces RO/RW terminology while preserving the underlying access guard. Existing access settings are retained; database resets enable Safe Mode.
+- A unified scanner supports full, directory and file targets, library scans, verification of indexed files, and scan followed by verification.
+- Administrator credentials persist across restarts; an existing nonempty environment password is migrated on first startup. If credentials were lost before upgrading, a one-time setup code is printed to the logs. Keep logs private.
+- Settings supports account changes, selection of a library subdirectory within the mounted root, hardware diagnostics, SQLite backup/download/check/optimization, library purge and factory reset. Directory changes require an empty index; other Docker mounts must still be configured at container level.
+- Backups are generated daily when idle, retaining seven server-side snapshots; download a copy to retain it independently. Backup files contain sensitive account hashes and metadata.
+- Purge clears indexed library data, assignments, metadata, health results and job/audit history but preserves the account and settings. Factory reset also removes account and settings and creates a fresh setup code. Both require the administrator password and typed confirmation; neither deletes or modifies media. Previously saved backups remain available.
+- To restore a downloaded SQLite backup manually, stop the container, copy the current config to a secure backup location, replace `/config/scout.db` with the saved database, remove any stale `scout.db-wal` and `scout.db-shm` sidecars from the stopped instance, ensure ownership is correct, then start the container. In-GUI restore is deferred.
+- GPU diagnostics list device visibility and available driver capabilities, not verified decode throughput. The AMD/Intel example template exposes the device as an explicit field; existing Extra Parameters mappings continue to work.
+- GitHub Actions includes real Flask HTTP tests and a Docker smoke test before publication.
+
+Metadata provider changes, persistent job queues, cross-filesystem moves, rollback, physical track reordering, additional destination/quarantine mounts and comprehensive GPU decode tests remain pending.
+
+
+## v0.5.0: offline cleanup and issue management
+
+- Dashboard counters open issue-specific, paginated file inventories. Select matching files and preview rescans, integrity checks, English default changes or in-place filename normalization.
+- Show pages use compact episode rows with expandable inspection and season selection. Settings has section navigation. All web templates are bundled locally.
+- Initial cleanup detects existing season directories under indexed shows, including common French, German, Spanish, Italian, Russian, Japanese and other naming patterns. Canonical names are **lowercase** `season 00`, `season 01`, `season 02`, etc. Filename episode identifiers remain uppercase `S01E01`.
+- Preview and explicitly select folder renames. Safe Mode must be OFF to apply. Folder renames preserve all contents, including subtitles and artwork. Existing or overlapping destinations are blocked; no automatic merging or deletion.
+- Folder operations have a durable intent journal, conservative reversal and explicit database reconciliation for interrupted renames. Reversal refuses changed folder trees. Linux `renameat2` with no-replace support is required; unsupported filesystems fail rather than overwrite.
+- Confirmed bulk plans are stored in SQLite and dispatched by one worker. Queued jobs survive restart; running jobs are marked interrupted, not blindly replayed. Plans are revalidated before dispatch, including Safe Mode and source/destination checks. Cancel queued jobs in Jobs.
+- A pre-upgrade database snapshot is made before schema version 5 is initialized. Existing database and settings are preserved. Purge/reset clears the queue and folder journal as well as the library index; media stays untouched.
+
+### Limitations
+
+This is a development release. The queue currently covers confirmed bulk operations; standalone scans and folder cleanup still use the global lock. Cross-filesystem moves, automatic folder merging, general file-operation rollback, quarantine, in-GUI backup restore, full concurrent scheduling, external subtitle renaming and metadata replacement are not included. In-place episode renaming still blocks possible sidecars and uses the existing hard-link-based move engine. Folder cleanup only finds directories represented by indexed media. Rescan after upgrading to take advantage of improved parsing. Actual Unraid FUSE rename compatibility and browser/Docker runtime are not verified locally; CI includes HTTP and Docker smoke tests.

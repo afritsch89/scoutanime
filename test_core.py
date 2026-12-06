@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as tmp:
  with app.db() as c:r=c.execute('select * from media').fetchone();assert r['show']=='Example' and r['episode']==1;assert c.execute('select count(*) from jobs').fetchone()[0]==1
  app.scan();assert app.STATUS['skipped']==1
  html=Environment(autoescape=True).from_string(app.TEMPLATE).render(groups={'Unclassified':{'Example':{1:[(r,False,False,True,True)]}}},category_of=lambda p:'Unclassified',category_paths={},view='category',jobs=[],has_english=lambda r:1,counts={},status='Idle',cats=app.CATS,token='test',q='',mode='all',total=1,logs=[])
- assert 'Example' in html and 'English audio 1/1' in html and 'Season 01' in html
+ assert 'Example' in html and 'English audio 1/1' in html and 'season 01' in html
  print('PASS: scan, SQLite insert, incremental skip, job history, grouped template rendering')
 
 # Persistent settings and backend write guard; no media mutation needed.
@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory() as tmp:
  assert len(groups['Family']['Example'][1])==1
  assert groups['Ecchi']['Example'][None][0][0]['path'].endswith('ep2.mkv')
  html=Environment(autoescape=True).from_string(app.TEMPLATE).render(groups=groups,category_of=app.category_of,category_paths={},view='category',jobs=[],has_english=lambda r:0,counts={},status='Idle',cats=app.CATS,token='test',q='',mode='all',total=4,logs=[])
- assert 'Season 00 — Specials' in html and 'S00E01' in html and 'data-assigned hidden' in html and 'Unassigned' in html
+ assert 'season 00 — Specials' in html and 'S00E01' in html and 'data-assigned hidden' in html and 'Unassigned' in html
  assert '<option selected>Ecchi</option>' in html and '<option selected>Family</option>' in html
  class Form(dict):
   def getlist(self,key):return self[key]
@@ -126,7 +126,7 @@ with tempfile.TemporaryDirectory() as tmp:
  groups=app.group_library([(r,False,False,False,False) for r in rows],app.CATS)
  args=dict(groups=groups,category_of=app.category_of,category_paths={},view='category',jobs=[],has_english=lambda r:0,counts={},status='Idle',cats=app.CATS,token='test',q='',mode='all',total=2,logs=[],show_url=lambda c,n:'/show?example')
  html=Environment(autoescape=True).from_string(app.TEMPLATE).render(**args,detail=True,screen='show')
- assert 'id=bulk-form' in html and 'Season 00 — Specials' in html and 'notice-apply' in html
+ assert 'id=bulk-form' in html and 'season 00 — Specials' in html and 'notice-apply' in html
  html=Environment(autoescape=True).from_string(app.TEMPLATE).render(**args,detail=False,screen='library')
  assert 'id=bulk-form' not in html and '/show?example' in html and 'Approve move' not in html
  print('PASS: scoped bulk selection, signed preview, RO enforcement, stale collision rejection, actual safe rename, show/library templates')

@@ -1,3 +1,25 @@
+# v0.5.0 — Offline Cleanup & Issue Management (development preview)
+
+- Clickable, issue-specific dashboard metrics, including naming and folder issues.
+- Paginated issue inventory with reviewed bulk actions and in-place naming previews.
+- Compact episode rows, season selection, contextual bulk controls and settings navigation.
+- Local multilingual season-folder detection and lowercase `season XX` naming throughout.
+- Initial cleanup with destination conflict protection, folder rename journal, reversible unchanged folder trees and interrupted-rename database reconciliation.
+- Persistent serial bulk job queue with revalidation, cancellation and interrupted job status.
+- Pre-migration SQLite backup and schema indexes.
+- Local HTML templates and expanded regression tests.
+- Deferred: cross-filesystem moves, automatic merging, quarantine, general file rollback, GUI restore, concurrency and metadata provider replacement.
+
+## 0.4.3 — configuration and stability
+
+- Safe Mode terminology and persistent write protection.
+- Token-protected first-run account and library setup; hashed persistent administrator credentials and account changes.
+- Unified scanner, recursive targets, scan plus verification, clickable issue statistics.
+- Settings: SQLite backups, integrity check, optimization, library purge and factory reset. Both resets preserve media, require administrator confirmation and block while jobs run.
+- Hardware diagnostics and explicit AMD/Intel device template field.
+- Added configuration and reset regression tests, Flask HTTP tests and pre-publish Docker smoke test.
+- Deferred: GUI restore, additional directory configuration, advanced hardware tests, metadata replacement and persistent queue.
+
 ## 0.4.2 — navigation and scoped bulk operations
 
 - Dedicated show pages, library/scanner/jobs/settings navigation and modal form feedback.

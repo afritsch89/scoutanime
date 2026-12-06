@@ -3,7 +3,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg mkvtooln
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 WORKDIR /app
-COPY app.py .
+COPY app.py config_service.py normalization.py .
 COPY assets ./assets
+COPY web ./web
 EXPOSE 8099
 CMD ["python", "app.py"]
