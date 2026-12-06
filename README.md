@@ -95,7 +95,7 @@ ScoutAnime includes an Unraid Docker template. Community Applications listing ap
 
 ```bash
    mkdir -p /boot/config/plugins/dockerMan/templates-user
-   curl -fL https://raw.githubusercontent.com/Janos42us/ScoutAnime/main/templates/scoutanime.xml \\
+   curl -fL https://raw.githubusercontent.com/afritsch89/scoutanime/main/templates/scoutanime.xml \\
      -o /boot/config/plugins/dockerMan/templates-user/my-scoutanime.xml
    mkdir -p /mnt/user/appdata/scoutanime
    chown 99:100 /mnt/user/appdata/scoutanime
